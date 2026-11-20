@@ -82,6 +82,7 @@ final class PDFDocument : IRenderingContext2D
         if (_finished)
             throw new PDFException("PDFDocument already finalized.");
 
+        assert(_tileDepth == 0, "a tile was left open (beginTile without endTile)");
         _finished = true;
 
         // end the current page
@@ -173,6 +174,7 @@ final class PDFDocument : IRenderingContext2D
 
     override void fillText(const(char)[] text, float x, float y)
     {
+        assert(_tileDepth == 0, "cannot draw text while defining a tile (beginTile/endTile)");
         string fontPDFName;
         object_id fontObjectId;
 
@@ -303,6 +305,7 @@ final class PDFDocument : IRenderingContext2D
 
     override void drawImage(Image image, float x, float y, float width, float height)
     {
+        assert(_tileDepth == 0, "cannot draw an image while defining a tile (beginTile/endTile)");
         string imageName;
         object_id id;
         getImage(image, imageName, id);
@@ -335,7 +338,9 @@ final class PDFDocument : IRenderingContext2D
     override void fillStyle(Brush brush)
     {
         _fillStyle = brush;
-        if (_fillStyle != _pdfFillStyle)
+        if (_tileDepth > 0)
+            _tileSetColor = true; // Explicit colour inside a tile -> coloured cell instead of stencil
+        if (_fillStyleIsPattern || _fillStyle != _pdfFillStyle)
         {
             ubyte[4] c = brush.toRGBAColor();
             outFloat(c[0] / 255.0f);
@@ -344,6 +349,10 @@ final class PDFDocument : IRenderingContext2D
             output(" rg");
             setNonStrokeAlpha(c[3]);
             _pdfFillStyle = brush;
+            _fillStyleIsPattern = false;
+            _activePatternName = null; // An explicit fill colour supersedes any active tiling pattern
+            _activePatternIsStencil = false;
+            _activeStencilSource = -1;
         }
     }
 
@@ -355,6 +364,8 @@ final class PDFDocument : IRenderingContext2D
     override void strokeStyle(Brush brush)
     {
         _strokeStyle = brush;
+        if (_tileDepth > 0)
+            _tileSetColor = true; // Explicit colour inside a tile -> coloured cell instead of stencil
         if (_strokeStyle != _pdfStrokeStyle)
         {
             ubyte[4] c = brush.toRGBAColor();
@@ -459,6 +470,7 @@ final class PDFDocument : IRenderingContext2D
 
     override void fill()
     {
+        emitActivePattern();
         outDelim();
         output("f");
     }
@@ -471,8 +483,16 @@ final class PDFDocument : IRenderingContext2D
 
     override void fillAndStroke()
     {
+        emitActivePattern();
         outDelim();
         output("B");
+    }
+
+    override void fillAndStrokeWinding()
+    {
+        emitActivePattern();
+        outDelim();
+        output("B*");
     }
 
     override void closePath()
@@ -549,6 +569,555 @@ private:
 
     // </alpha support>
 
+    // <tiling patterns>
+
+    bool _fillStyleIsPattern;
+
+    // The pattern that the next painted shape should fill with, resolved at paint time so a stencil's hatch colour
+    // is taken from the contour's current colour rather than from whatever was current when endTile ran. For a
+    // coloured cell _activePatternName identifies the registered PaintType 1 pattern; for a stencil cell
+    // _activeStencilSource indexes the uncoloured source whose PaintType 1 tinted variant is built at paint time.
+    string _activePatternName;
+    bool _activePatternIsStencil;
+    int _activeStencilSource = -1;
+
+    // The page content buffer parked while a tile cell is being defined (see beginTile/endTile), plus the
+    // tile's dimensions. _tileDepth is 0 when drawing on the page and >0 while drawing into a tile.
+    ubyte[] _parkedBytes;
+    float _tileWidthMm, _tileHeightMm;
+    int _tileDepth;
+
+    // Intent flag for the tile being defined: set by fillStyle/strokeStyle while _tileDepth > 0. endTile
+    // classifies the cell from this flag (coloured when true, stencil when false).
+    bool _tileSetColor;
+
+    /**
+    Begin defining a tiling pattern by drawing it with the canvas API.
+
+    How it works: PDFDocument writes every operator into one append-only buffer (`_bytes`). A tile is just a
+    run of such operators that must end up in the pattern's stream instead of the page's, and its length is
+    only known once we are done drawing it. So `beginTile` parks the page buffer and starts a fresh empty
+    one; every output()/outFloat()/outDelim() keeps appending to `_bytes` as usual, but that now *is* the tile.
+    `endTile` lifts those bytes out and restores the parked page buffer. Because no object/dictionary/xref
+    writing happens while a tile is open (guarded by asserts), nothing else observes the swap.
+
+    The tile stream starts from a fresh PDF graphics state, so its coordinate system is primed to match the
+    canvas convention (millimeters, y-down, origin at top-left) exactly like beginPage() does for the page.
+    Params:
+        widthMm = Cell width in millimeters.
+        heightMm = Cell height in millimeters.
+    */
+    public override void beginTile(float widthMm, float heightMm)
+    {
+        assert(_pageDescriptions.length > 0, "beginTile called outside of a page");
+        assert(_tileDepth == 0, "nested tiles are not supported");
+        ++_tileDepth;
+
+        // Park the page buffer and start a fresh one for the tile.
+        _parkedBytes = _bytes;
+        _bytes = null;
+        _tileWidthMm = widthMm;
+        _tileHeightMm = heightMm;
+
+        // Seed the empty tile buffer with a newline: outDelim() inspects the last byte of `_bytes`, and an
+        // empty buffer has none. A newline is itself a PDF whitespace delimiter, so this neither changes the
+        // meaning of the stream nor adds a visible token — it just gives outDelim() something to look at.
+        output('\n');
+
+        // Match the canvas coordinate convention inside the tile (see beginPage for the same flip on a page).
+        transform(1, 0, 0, -1, 0, heightMm);
+
+        // The style/dash caches record what was already emitted into the *page* stream. This new tile stream
+        // is empty, so those cached operators are not present in it: reset the caches so the tile re-emits
+        // whatever colour or dash pattern it actually uses (otherwise a colour equal to the page's current one
+        // would be elided and never appear in the tile at all).
+        _pdfFillStyle = Brush.init;
+        _pdfStrokeStyle = Brush.init;
+        _fillStyleIsPattern = false;
+        _isSetDashPattern = false;
+        _tileSetColor = false; // until a style setter runs inside this tile, it is a stencil cell
+    }
+
+    /**
+    Finish the tile started by beginTile and install it as the current fill pattern.
+    Whether the pattern keeps its own colours (PaintType 1) or acts as a mask tinted with the contour colour
+    (stencil) is decided by _tileSetColor: true when any explicit fill/stroke colour was set between beginTile
+    and endTile, false otherwise.
+    */
+    public override void endTile()
+    {
+        assert(_tileDepth == 1, "endTile called without a matching beginTile");
+
+        // Lift the tile content out of _bytes and restore the parked page buffer. The tile bytes never enter
+        // the page stream; they become the pattern's content stream instead.
+        ubyte[] tileContent = _bytes;
+        _bytes = _parkedBytes;
+        _parkedBytes = null;
+        --_tileDepth;
+
+        // Reset the caches again: everything cached just now was emitted into the *tile* stream, which is
+        // gone, so subsequent page drawing must re-emit its own colour/dash operators.
+        _pdfFillStyle = Brush.init;
+        _pdfStrokeStyle = Brush.init;
+        _isSetDashPattern = false;
+
+        TilingCell cell;
+        cell.width = _tileWidthMm;
+        cell.height = _tileHeightMm;
+        cell.content = cast(string) tileContent;
+        if (cell.width <= 0 || cell.height <= 0)
+            return; // degenerate cell: keep the current fill style rather than install a broken pattern
+
+        installPattern(cell, !_tileSetColor);
+    }
+
+    /// Register `cell` as a pattern (deduplicated) and make it the pattern the next painted shape fills with.
+    /// Used by endTile. Assumes a non-degenerate cell.
+    /// The actual colour-space selection / tint operands are deferred to paint time (see emitActivePattern), so a
+    /// stencil pattern is tinted from the contour's current stroke colour rather than from the colour that happened
+    /// to be current when endTile was called.
+    /// Params:
+    ///     isStencil = true when the cell carries no colours of its own and must be tinted with the contour
+    ///                 colour (PDF PaintType 2); false bakes the cell's own colours (PaintType 1).
+    void installPattern(TilingCell cell, bool isStencil)
+    {
+        // A coloured (PaintType 1) cell carries its own colours and is registered as a writable pattern directly.
+        // A stencil cell carries no colours of its own: it is kept only as a "source" so its geometry can be reused,
+        // and the concrete PaintType 1 pattern (with the contour colour baked in) is created at paint time by
+        // emitActivePattern. This sidesteps the PaintType 2 tint/base-space mechanism that viewers disagree about
+        // (Ghostscript rejects the inline "[/Pattern [/DeviceRGB]] cs" array operand; PDF.js crashes on a bare
+        // "/Pattern cs" with no base). Baking the colour into the cell as PaintType 1 works everywhere and matches
+        // what the SVG backend does.
+        if (!isStencil)
+        {
+            PatternDesc* pattern = findOrAddPattern(cell, false);
+            if (pattern is null)
+                return;
+            _activePatternName = pattern.pdfName;
+            _activePatternIsStencil = false;
+        }
+        else
+        {
+            if (cell.content.length == 0)
+                return; // an empty cell would paint nothing at all
+            int src = stencilSourceIndex(cell);
+            if (src < 0)
+            {
+                StencilSource s;
+                s.cell = cell;
+                _stencilSources ~= s;
+                src = cast(int)_stencilSources.length - 1;
+            }
+            _activeStencilSource = src;
+            _activePatternIsStencil = true;
+        }
+
+        // Remember the active pattern to apply on the next painted shape; emit nothing yet. The concrete pattern
+        // that gets painted (with the right colour baked in for a stencil) is resolved at paint time.
+        _fillStyleIsPattern = true;
+        _pdfFillStyle = Brush.init;
+    }
+
+    /// Emit the colour-space selection and (for a stencil) tint operands for the active tiling pattern, taken from
+    /// the contour's current stroke colour. Called right before each painted shape so the stencil follows the
+    /// contour rather than the state captured at endTile. No-op when no pattern is active.
+    void emitActivePattern()
+    {
+        if (!_fillStyleIsPattern)
+            return;
+
+        // Resolve which concrete pattern to paint: a coloured cell paints as-is (PaintType 1); a stencil cell is
+        // baked with the contour's current stroke colour into a PaintType 1 variant, so the hatch follows the
+        // outline without relying on the PaintType 2 tint/base-space mechanism that viewers disagree about.
+        string paintName;
+        if (_activePatternIsStencil)
+        {
+            if (_activeStencilSource < 0 || _activeStencilSource >= cast(int)_stencilSources.length)
+                return; // no stencil source to paint from
+            // Bake the contour's two colours into the cell: filled geometry paints with the current fill
+            // colour (rg), stroked geometry with the current stroke colour (RG).
+            ubyte[4] fillTint = _fillStyle.toRGBAColor();
+            ubyte[4] strokeTint = _strokeStyle.toRGBAColor();
+            PatternDesc* tinted = findOrAddTintedPattern(_activeStencilSource, fillTint, strokeTint);
+            if (tinted is null)
+                return; // no cell to paint
+            paintName = tinted.pdfName;
+        }
+        else
+        {
+            if (_activePatternName.length == 0)
+                return;
+            paintName = _activePatternName;
+        }
+
+        // Register the concrete pattern on this page's resources now that it is known, so the "/paintName scn"
+        // reference below resolves.
+        PatternDesc* used = patternByName(paintName);
+        if (used !is null)
+            currentPage.markAsUsingThisPattern(used.pdfName, used.id);
+
+        // Select the pattern colour space by name and reference the (coloured) pattern.
+        outDelim();
+        output("/Pattern cs");
+        outName(paintName);
+        output(" scn");
+
+        // The cell paints with the colours baked into its own content stream, which never carry an alpha
+        // operator. Assert an opaque non-stroke alpha so a coloured tile does not inherit the page's current /ca
+        // (e.g. left over from a semi-transparent shape drawn earlier), matching SVG which bakes each colour opaque.
+        setNonStrokeAlpha(255);
+
+        // A pattern space has been (re)selected: any cached fill colour must be re-emitted later.
+        _pdfFillStyle = Brush.init;
+    }
+
+    /// A cell of a repeating (tiling) paint, for hatching and raster fills.
+    struct TilingCell
+    {
+        /// Size of one repetition of the pattern, in millimeters.
+        float width, height;
+        /// Drawing commands of a single cell, expressed in the cell's own coordinate system:
+        /// (0,0) is the top-left corner of the cell, y increases downwards, units are millimeters.
+        string content;
+    }
+
+    struct PatternDesc
+    {
+        object_id id;         // the pattern object id (dictionary + content stream in one object)
+        string pdfName;       // name used in content streams and page resources, e.g. "Pattern1"
+        TilingCell cell;      // the (normalized, coloured) cell this pattern paints with
+        int stencilSource;    // index into _stencilSources if this is a baked tint of that source; -1 if natively coloured
+    }
+
+    /// An uncoloured tiling cell drawn between beginTile/endTile. It is never written as a pattern object by
+    /// itself: at paint time its geometry + content are reused to build PaintType 1 (coloured) variants with the
+    /// contour colour baked in (see findOrAddTintedPattern). Keeping the source separate avoids emitting orphan
+    /// PaintType 2 patterns that no page references.
+    struct StencilSource
+    {
+        TilingCell cell;
+    }
+
+    PatternDesc[] _patterns;
+    StencilSource[] _stencilSources;
+
+    /// Find an existing pattern identical to `cell`, or create a new one. All registered patterns are PaintType 1
+    /// (coloured). Returns: pointer into `_patterns`, or null if `cell` has no content.
+    PatternDesc* findOrAddPattern(TilingCell cell, bool isStencil)
+    {
+        assert(!isStencil, "stencil cells must go through the stencil-source path, not findOrAddPattern");
+
+        foreach(ref p; _patterns)
+            if (p.stencilSource == -1 && p.cell.width == cell.width && p.cell.height == cell.height
+                && p.cell.content == cell.content)
+                return &p;
+
+        if (cell.content.length == 0)
+            return null; // an empty pattern would paint nothing at all
+
+        PatternDesc p;
+        p.id = _pool.allocateObjectId();
+        p.pdfName = format("Pattern%d", _patterns.length + 1);
+        p.cell = cell;
+        p.stencilSource = -1; // natively coloured cell, not derived from a stencil source
+        _patterns ~= p;
+        return &_patterns[$-1];
+    }
+
+    /// Index of an existing stencil source identical to `cell`, or -1 if there is none.
+    int stencilSourceIndex(TilingCell cell)
+    {
+        foreach(ref s; _stencilSources)
+            if (s.cell.width == cell.width && s.cell.height == cell.height && s.cell.content == cell.content)
+                return cast(int)(&s - &_stencilSources[0]);
+        return -1;
+    }
+
+    /// Look up a registered pattern by its PDF name. Returns: pointer into `_patterns`, or null if absent.
+    PatternDesc* patternByName(string name)
+    {
+        foreach(ref p; _patterns)
+            if (p.pdfName == name)
+                return &p;
+        return null;
+    }
+
+    /**
+    Find or create a PaintType 1 (coloured) variant of the stencil source at `srcIndex`, with the contour's
+    colours baked into its cell content. The source carries no colours, so we prepend both colour operators:
+    "<r> <g> <b> rg" for filled geometry (e.g. checkerboard squares) and "<r> <g> <b> RG" for stroked geometry
+    (e.g. hatch lines). A pattern's content stream starts from the default graphics state where fill resolves
+    to rg and stroke to RG, so each kind of geometry paints its own tint — which every PDF viewer supports
+    (unlike the PaintType 2 tint/base-space mechanism). Deduplicated per (source, fillTint, strokeTint) so
+    repeated shapes with the same outline colours reuse one pattern object.
+    */
+    PatternDesc* findOrAddTintedPattern(int srcIndex, ubyte[4] fillTint, ubyte[4] strokeTint)
+    {
+        if (srcIndex < 0 || srcIndex >= cast(int)_stencilSources.length)
+            return null;
+        ref StencilSource src = _stencilSources[srcIndex];
+        if (src.cell.content.length == 0)
+            return null;
+
+        // The baked cell: "<fr> <fg> <fb> rg <sr> <sg> <sb> RG" then the original stencil content. Formatted
+        // exactly like outFloat() (format("%f"), comma->dot, stripNumber) so identical tints dedup to an
+        // identical stream string.
+        import std.format : format;
+        auto numText = (float f) { char[] s = format("%f", f).dup; replaceCommaPerDot(s); return stripNumber(s).idup; };
+        string tintedContent = format("%s %s %s rg %s %s %s RG ",
+            numText(fillTint[0] / 255.0f), numText(fillTint[1] / 255.0f), numText(fillTint[2] / 255.0f),
+            numText(strokeTint[0] / 255.0f), numText(strokeTint[1] / 255.0f), numText(strokeTint[2] / 255.0f))
+            ~ src.cell.content;
+
+        // Reuse a previously baked variant of this same source+tint if present.
+        foreach(ref p; _patterns)
+            if (p.stencilSource == srcIndex && p.cell.content == tintedContent)
+                return &p;
+
+        TilingCell tc;
+        tc.width = src.cell.width;
+        tc.height = src.cell.height;
+        tc.content = tintedContent;
+
+        PatternDesc p;
+        p.id = _pool.allocateObjectId();
+        p.pdfName = format("Pattern%d", _patterns.length + 1);
+        p.cell = tc;
+        p.stencilSource = srcIndex;
+        _patterns ~= p;
+        return &_patterns[$-1];
+    }
+
+    /// Emit the pattern objects. Must happen after all pages have been written (their resources reference
+    /// the patterns) but before the xref table is generated.
+    void writePatternObjects()
+    {
+        foreach(ref p; _patterns)
+        {
+            // The canvas convention is millimetres with y increasing downwards, but a PDF tiling pattern's
+            // /BBox, /XStep and /YStep are interpreted in the pattern's own coordinate system, which is NOT
+            // scaled by the page's mm->pt CTM. Without a /Matrix a cell requested as 10mm would be drawn 10
+            // points wide (~3.5mm), i.e. too small. So we scale the pattern space into user (point) space with
+            // /Matrix = [k 0 0 k 0 0] where k converts millimetres to points; then BBox/XStep/YStep can stay in
+            // millimetres and the cell comes out the intended physical size, matching the SVG/HTML backends.
+            const float k = kMillimetersToPoints;
+
+            // The cell content is written in that same (y-down, millimetre) pattern space, primed by beginTile,
+            // so it lines up with the /Matrix-scaled cell. Every registered pattern is PaintType 1 (coloured): a
+            // natively coloured cell already carries its colours, and a stencil cell had the contour's fill and
+            // stroke colours baked into its stream as leading "r g b rg" / "r g b RG" operators when its tinted
+            // variant was built, so filled geometry paints the fill tint and stroked geometry the stroke tint.
+            // No PaintType 2 tint/base-space handling is needed here.
+            const(char)[] stream = p.cell.content;
+
+            // One single object holds both the pattern dictionary and its content stream: in a PDF a stream
+            // must directly follow the dictionary that describes it (with /Length), so the dictionary cannot
+            // be written as a separate object.
+            beginObject(p.id);
+                outBeginDict();
+                    outName("Type"); outName("Pattern");
+                    outName("PatternType"); outInteger(1); // tiling pattern
+                    outName("PaintType"); outInteger(1);   // coloured: the cell paints with its own baked colours
+                    // TilingType 1 = "cell spacing constant, no overlap": the cell content is clipped to the
+                    // BBox, so hatch lines may be drawn across the whole cell and are completed by the
+                    // neighbouring repetitions. This keeps them crisp (no antialiasing) at any zoom level.
+                    outName("TilingType"); outInteger(1);
+                    // Map pattern space (millimetres) into user space (points) so the cell is physically mm-sized.
+                    outName("Matrix");
+                        outBeginArray();
+                            outFloat(k); outFloat(0);
+                            outFloat(0); outFloat(k);
+                            outFloat(0); outFloat(0);
+                        outEndArray();
+                    outName("BBox");
+                        outBeginArray();
+                            outFloat(0); outFloat(0);
+                            outFloat(p.cell.width); outFloat(p.cell.height);
+                        outEndArray();
+                    outName("XStep"); outFloat(p.cell.width);
+                    outName("YStep"); outFloat(p.cell.height);
+                    outName("Length"); outInteger(cast(int) stream.length);
+                outEndDict();
+                // The cell content as an uncompressed stream: it is short, and readable output helps debugging.
+                outBeginStream();
+                    outputBytes(cast(const(ubyte)[]) stream);
+                outEndStream();
+            endObject();
+        }
+    }
+
+    unittest
+    {
+        // A tile defined with the canvas API must: (1) not leak its operators into the page stream,
+        // (2) keep the page's own drawing intact around it, and (3) emit a colour operator inside the
+        // pattern even when that colour equals the page's current one (the enter-cache-flush requirement).
+        auto doc = new PDFDocument(100, 100);
+        doc.beginPage();
+
+        // Page currently fills with red. If the caches were not flushed on tile entry, a red tile fill
+        // would be elided and never appear in the pattern stream.
+        doc.fillStyle(brush(255, 0, 0));
+        doc.fillRect(0, 0, 10, 10);
+
+        doc.beginTile(4, 4);
+        doc.fillStyle(brush(255, 0, 0)); // same colour as the page -> must still be re-emitted in the tile
+        doc.fillRect(0, 0, 2, 2);        // top-left square of a checkerboard cell
+        doc.endTile();
+
+        // Paint a shape with the (coloured) pattern so its colour-space selection is emitted at paint time.
+        doc.beginPath(20, 20);
+        doc.lineTo(35, 20);
+        doc.lineTo(35, 35);
+        doc.closePath();
+        doc.fillAndStrokeWinding();
+
+        // Drawing after the tile resumes on the page (blue), and its operator must be present.
+        doc.fillStyle(brush(0, 0, 255));
+        doc.fillRect(40, 40, 10, 10);
+        doc.endPage();
+
+        string pdf = cast(string) doc.bytes;
+
+        // The pattern dictionary + install operator are present (emitted when the shape was painted).
+        assert(pdf.indexOf("PatternType") >= 0);
+        assert(pdf.indexOf("/Pattern cs") >= 0);
+        assert(pdf.indexOf("/Pattern1 scn") >= 0);
+        // BBox/XStep/YStep match the requested cell size.
+        assert(pdf.indexOf("[0 0 4 4]") >= 0);
+        // A /Matrix scaling millimetres into points must be present, otherwise the cell would render at the
+        // wrong physical size (10 units = 10 points ~ 3.5mm instead of 10mm), diverging from SVG/HTML output.
+        assert(pdf.indexOf("Matrix[2.83465 0 0 2.83465 0 0]") >= 0);
+
+        // The tile's red fill and the page's blue fill both appear as distinct colour operators: proof that
+        // neither buffer leaked into the other and that the enter/exit cache resets forced re-emission.
+        assert(pdf.indexOf("1 0 0 rg") >= 0); // red (page AND tile each emit it, dedup is per-buffer)
+        assert(pdf.indexOf("0 0 1 rg") >= 0); // blue (page, after the tile)
+
+        // The page must not have been corrupted by the swap: it still ends with the trailer/xref.
+        assert(pdf.indexOf("%%EOF") >= 0);
+    }
+
+    unittest
+    {
+        // A stencil tiling cell (no colour of its own) must be painted by baking the contour's stroke colour into a
+        // PaintType 1 variant and selecting it with the name form "/Pattern cs /Name scn". This avoids the PaintType
+        // 2 tint/base-space mechanism that viewers disagree about: Ghostscript rejects the inline "[/Pattern
+        // [/DeviceRGB]] cs" array operand, while PDF.js crashes on a bare "/Pattern cs" with no base. Baking the
+        // colour into the cell (as SVG does) works everywhere and makes the hatch follow the outline's colour.
+        auto doc = new PDFDocument(100, 100);
+        doc.beginPage();
+
+        doc.strokeStyle(brush(0, 0, 255)); // blue contour -> the baked hatch colour source
+        doc.beginTile(4, 4);
+        doc.lineWidth(0.5f);
+        doc.beginPath(0, 0);
+        doc.lineTo(4, 4);
+        doc.stroke();
+        doc.endTile(); // no colour set inside the tile -> auto-detected as a stencil cell
+
+        // Build and paint the contour; the pattern is applied at this point using the current stroke colour.
+        doc.beginPath(10, 10);
+        doc.lineTo(40, 10);
+        doc.lineTo(40, 40);
+        doc.closePath();
+        doc.fillAndStrokeWinding(); // would paint the pattern; only the emitted operators matter here
+        doc.endPage();
+
+        string pdf = cast(string) doc.bytes;
+
+        // The cell content is baked with the contour's colours: a fill tint (rg) and a stroke tint (RG), so
+        // filled geometry paints in the contour's fill colour just as stroked hatch lines paint in its stroke
+        // colour. Baking turns the stencil into a coloured (PaintType 1) pattern, which every viewer supports.
+        ptrdiff_t rgT = pdf.indexOf(" rg ");
+        assert(rgT >= 0 && pdf.indexOf(" RG ", rgT) > rgT, "stencil cell did not get both contour colours baked in as DeviceRGB");
+
+        // The page selects the pattern with the universally-accepted name form, NOT the array form Ghostscript
+        // rejects, and references a PaintType 1 (coloured) pattern.
+        assert(pdf.indexOf("[/Pattern [/DeviceRGB]]") < 0, "must not emit the array colour-space operand on cs");
+        ptrdiff_t csPos = pdf.indexOf("/Pattern cs");
+        assert(csPos >= 0, "pattern colour space was not selected by name at paint time");
+        ptrdiff_t scnPos = csPos + pdf[csPos .. $].indexOf("scn");
+        assert(scnPos >= 0 && csPos < scnPos, "the pattern name must be referenced by scn after the colour space");
+        // Exactly one PaintType value appears in each pattern object; none of them may be a stencil (PaintType 2).
+        assert(pdf.indexOf("PaintType 2") < 0, "a stencil cell must not be emitted as PaintType 2");
+        assert(pdf.indexOf("PaintType 1") >= 0, "the baked hatch must be emitted as PaintType 1");
+    }
+
+    unittest
+    {
+        // A stencil cell built from FILLED geometry (checkerboard via fillRect, like PIAS d_2x2raster) carries
+        // no colour operator of its own: without a baked rg tint it would paint with the default initial fill
+        // colour (black). The contour's fill colour must reach the filled squares through the leading "rg"
+        // operator, while stroked geometry in the same cell would take the "RG" tint.
+        auto doc = new PDFDocument(100, 100);
+        doc.beginPage();
+
+        doc.fillStyle(brush(0, 0, 255));   // blue contour: source of the fill tint
+        doc.strokeStyle(brush(0, 0, 255)); // and of the stroke tint
+        doc.beginTile(4, 4);
+        doc.fillRect(0, 0, 2, 2);          // two checker squares, no colour set inside -> stencil
+        doc.fillRect(2, 2, 4, 4);
+        doc.endTile();
+
+        doc.beginPath(10, 10);
+        doc.lineTo(40, 10);
+        doc.lineTo(40, 40);
+        doc.closePath();
+        doc.fillAndStrokeWinding(); // paints the pattern; bake happens here, at paint time
+        doc.endPage();
+
+        string pdf = cast(string) doc.bytes;
+
+        // The filled squares paint blue: the baked cell starts with a non-stroke (rg) tint — the contour's
+        // fill colour — before beginTile's coordinate priming and the re/f geometry. Without the rg tint the
+        // checkerboard rendered black (the default initial fill colour of the pattern's fresh graphics state).
+        ptrdiff_t bakedRg = pdf.indexOf(" rg ");
+        assert(bakedRg >= 0, "filled stencil cell did not get a contour fill colour baked in");
+        ptrdiff_t rePos = pdf.indexOf("re f", bakedRg);
+        assert(rePos > bakedRg, "baked colour operator must precede the cell geometry");
+        // The stencil stays a mask of uncoloured geometry internally: dedup keeps one source, and the emitted
+        // pattern is PaintType 1 like any other.
+        assert(pdf.indexOf("PaintType 2") < 0, "filled stencil must not be emitted as PaintType 2");
+    }
+
+    unittest
+    {
+        // A coloured (PaintType 1) tiling pattern painted after a semi-transparent shape must not inherit that
+        // shape's fill alpha. PDF keeps /ca as a page-global ExtGState, so without asserting an opaque non-stroke
+        // alpha at paint time the tile would render transparent in PDF while SVG bakes each cell colour opaque.
+        auto doc = new PDFDocument(100, 100);
+        doc.beginPage();
+
+        doc.fillStyle("rgba(0,255,0,0.5)"); // leaves a ca=0.5 ExtGState active on the page
+        doc.fillRect(0, 0, 10, 10);
+
+        doc.beginTile(6, 6);
+        doc.fillStyle("purple");            // coloured cell (its own colour -> PaintType 1)
+        doc.fillRect(0, 0, 3, 3);
+        doc.endTile();
+
+        doc.beginPath(20, 20);
+        doc.lineTo(50, 20);
+        doc.lineTo(50, 50);
+        doc.closePath();
+        doc.fillAndStroke();                // paints the coloured pattern; must be opaque, not ca=0.5
+        doc.endPage();
+
+        string pdf = cast(string) doc.bytes;
+
+        ptrdiff_t scnPos = pdf.indexOf("/Pattern1 scn");
+        assert(scnPos >= 0, "coloured pattern was not emitted at paint time");
+        // Right after the pattern name comes an opaque (ca=1 -> /Tff) alpha operator, not the leaked 0.5 (/T80).
+        ptrdiff_t tailRel = pdf[scnPos .. $].indexOf("/Tff gs");
+        assert(tailRel >= 0 && tailRel < 16, "coloured pattern paint did not assert an opaque fill alpha");
+        // And no /T80 (ca=0.5) operator sits between the scn and the paint operator B.
+        ptrdiff_t bRel = pdf[scnPos .. $].indexOf("B");
+        ptrdiff_t t80Rel = pdf[scnPos .. $].indexOf("/T80 gs");
+        assert(!(t80Rel >= 0 && bRel >= 0 && t80Rel < bRel), "coloured pattern inherited the earlier semi-transparent alpha");
+    }
+
+    // </tiling patterns>
+
 
     void finalizeOutput()
     {
@@ -593,6 +1162,20 @@ private:
                         }
                         outEndDict();
 
+                    // List all tiling patterns used by that page (only emitted when there are any, as an
+                    // empty /Pattern dictionary is not allowed).
+                    if (_pageDescriptions[i].patternUsed.length)
+                    {
+                        outName("Pattern");
+                            outBeginDict();
+                            foreach(pu; _pageDescriptions[i].patternUsed.byKeyValue)
+                            {
+                                outName(pu.key);
+                                outReference(pu.value);
+                            }
+                            outEndDict();
+                    }
+
                     // Point to extended graphics state (shared across pages)
                     outName("ExtGState");
                     outReference(_extGStateId);
@@ -624,6 +1207,9 @@ private:
                     outEndDict();
                 }
         endDictObject();
+
+        // Generate the tiling pattern objects (referenced by the page resources written above)
+        writePatternObjects();
 
         // Generates /Image objects
         foreach(pair; _imagePDFInfos.byKeyValue())
@@ -928,6 +1514,10 @@ private:
 
         _pdfFillStyle = Brush(0, 0, 0);
         _pdfStrokeStyle = Brush(0, 0, 0);
+        _fillStyleIsPattern = false; // a new page always starts in DeviceRGB colour space
+        _activePatternName = null;   // no tiling pattern carries over to a new page
+        _activePatternIsStencil = false;
+        _activeStencilSource = -1;
 
         // Restore existing state (Note: not necessary the first page, should be cached).
         fillStyle(_fillStyle);
@@ -960,10 +1550,16 @@ private:
         object_id contentId;       // content of the page id
         object_id[string] fontUsed;  // a map of font objects used in that page
         object_id[string] imageUsed;  // a map of image objects used in that page
+        object_id[string] patternUsed; // a map of pattern objects used in that page
 
         void markAsUsingThisImage(string imagePDFName, object_id imageObjectId)
         {
             imageUsed[imagePDFName] = imageObjectId;
+        }
+
+        void markAsUsingThisPattern(string patternPDFName, object_id patternObjectId)
+        {
+            patternUsed[patternPDFName] = patternObjectId;
         }
 
         void markAsUsingThisFont(string fontPDFName, object_id fontObjectId)
@@ -1009,6 +1605,11 @@ private:
     // Returns: the object ID.
     void beginObject(object_id id)
     {
+        // While defining a tile we have parked the page buffer and are collecting content-stream operators;
+        // writing an object (or starting/ending a page, drawing text or images, which all open objects) would
+        // corrupt both streams and register resources on the wrong object. Tiles only hold path output.
+        assert(_tileDepth == 0, "cannot write PDF objects while defining a tile (beginTile/endTile)");
+
         outDelim();
 
         _pool.setObjectOffset(id, currentOffset());

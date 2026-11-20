@@ -43,6 +43,45 @@ void main(string[] args)
             closePath();
             fill();
 
+            // Hash pattern, inherited colour (stencil), winding fill.
+            beginTile(10, 10);
+            lineWidth(.5);
+            beginPath(-5, 0);
+            lineTo(10, 15);
+            stroke();
+            beginPath(0, -5);
+            lineTo(15, 10);
+            stroke();
+            endTile();
+
+            save();
+            translate(100, 30);
+            lineWidth(1);
+            beginPath(0.0, 0.0);
+            lineTo(30.0, 0.0);
+            lineTo(30.0, 60.0);
+            lineTo(60.0, 60.0);
+            lineTo(60.0, 30.0);
+            lineTo(0.0, 30.0);
+            closePath();
+            fillAndStrokeWinding();
+            restore();
+
+            // Two-colour checker pattern.
+            beginTile(6, 6);
+            fillStyle = "purple";
+            fillRect(0, 0, 3, 3);
+            fillStyle = "darkslateblue";
+            fillRect(3, 3, 6, 6);
+            endTile();
+
+            strokeStyle = brush("darkblue");
+            beginPath(170, 140);
+            lineTo(170, 240);
+            lineTo(120, 150);
+            closePath();
+            fillAndStroke();
+
             // Prepare text settings
             fillStyle = brush("black");
             fontFace("Arial");

@@ -82,6 +82,22 @@ interface IRenderingContext2D
     ///ditto
     void strokeStyle(const(char)[] color); // equivalent to `strokeStyle(brush(color));`
 
+    /// Begin defining a tiling pattern by drawing it with the normal canvas API. Between `beginTile` and `endTile`,
+    /// all drawing goes into the tile cell rather than onto the page. The tile dimensions are `widthMm` x `heightMm`
+    /// and uses the same coordinate convention as the page: (0,0) at the top-left corner, y increasing downwards,
+    /// units in millimeters.
+    ///
+    /// Only path/colour/line/fill operations are allowed inside a tile; drawing text or images, or starting/ending
+    /// a page, is an error.
+    ///
+    /// See_also: endTile, which finishes the cell and installs it as the fill pattern.
+    void beginTile(float widthMm, float heightMm);
+
+    /// Finish the tile started by `beginTile` and install it as the current fill pattern.
+    /// The pattern becomes the fill for subsequent painted shapes and stays active until you set a plain
+    /// colour with `fillStyle`, define a new tile or start a new page.
+    void endTile();
+
     // DASHED LINES
 
     /// Sets the current line dash pattern (as used when stroking). The
@@ -140,6 +156,10 @@ interface IRenderingContext2D
     /// `fill` and `stroke` separately.
     /// Uses the last set fill style, line width for the whole path.
     void fillAndStroke();
+
+    /// Fills and strokes like `fillAndStroke`, but fills with the "nonzero winding number" rule instead of
+    /// the default "alternating (even-odd)" rule. Use this to fill self-intersecting polygons as a single area.
+    void fillAndStrokeWinding();
 
     /// Close the path, returning to the initial first point.
     /// TODO: specify exactly what it does.
