@@ -67,15 +67,12 @@ void main(string[] args)
             fillAndStrokeWinding();
             restore();
 
-            // Two-colour checker pattern.
+            // Checker pattern, inherited colour (stencil).
             beginTile(6, 6);
-            fillStyle = "purple";
             fillRect(0, 0, 3, 3);
-            fillStyle = "darkslateblue";
             fillRect(3, 3, 6, 6);
             endTile();
 
-            strokeStyle = brush("darkblue");
             beginPath(170, 140);
             lineTo(170, 240);
             lineTo(120, 150);

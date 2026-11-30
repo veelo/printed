@@ -347,12 +347,10 @@ final class PDFDocument : IRenderingContext2D
 
     override void fillStyle(Brush brush)
     {
-        if (_inTile)
-            _tileSetColor = true; // a colour set inside a cell makes it a coloured cell, not a stencil
-        else
-            _fillStyle = brush;   // what the page fills with; a cell's own colour does not change it
+        assert(!_inTile, "a tile cell has no colour of its own: it paints with the colour of the shape filled with it");
+        _fillStyle = brush;
 
-        if (fillIsPattern() || brush != _pdfFillStyle)
+        if (_activeStencilSource >= 0 || brush != _pdfFillStyle)
         {
             ubyte[4] c = brush.toRGBAColor();
             outFloat(c[0] / 255.0f);
@@ -361,11 +359,7 @@ final class PDFDocument : IRenderingContext2D
             output(" rg");
             setNonStrokeAlpha(c[3]);
             _pdfFillStyle = brush;
-            if (!_inTile) // an explicit page colour supersedes the installed tiling pattern
-            {
-                _activePattern = -1;
-                _activeStencilSource = -1;
-            }
+            _activeStencilSource = -1; // an explicit page colour supersedes the installed tiling pattern
         }
     }
 
@@ -376,10 +370,8 @@ final class PDFDocument : IRenderingContext2D
 
     override void strokeStyle(Brush brush)
     {
-        if (_inTile)
-            _tileSetColor = true;
-        else
-            _strokeStyle = brush;
+        assert(!_inTile, "a tile cell has no colour of its own: it paints with the colour of the shape filled with it");
+        _strokeStyle = brush;
 
         if (brush != _pdfStrokeStyle)
         {
@@ -589,13 +581,10 @@ private:
 
     // <tiling patterns>
 
-    // What the next painted shape fills with when that is a pattern rather than a colour: an index into `_patterns`
-    // for a cell that carries its own colours, or an index into `_stencilSources` for an uncoloured cell whose
-    // PaintType 1 variant is built from the contour's colours at paint time (see emitActivePattern).
-    // At most one of the two is set.
-    int _activePattern = -1;
+    // The uncoloured cell the next painted shape fills with, or -1 when it fills with a colour. The PaintType 1
+    // pattern that is really painted is derived from it at paint time, tinted with the contour's colours
+    // (see emitActivePattern).
     int _activeStencilSource = -1;
-    bool fillIsPattern() => _activePattern >= 0 || _activeStencilSource >= 0;
 
     // The page buffer parked while a cell is being defined, plus the cell's dimensions (see beginTile/endTile)
     // and the length the cell has after beginTile primed its coordinate system: a cell that drew nothing has no
@@ -604,9 +593,6 @@ private:
     float _tileWidthMm, _tileHeightMm;
     size_t _tilePrimedLength;
     bool _inTile;
-
-    // Set by fillStyle/strokeStyle while _inTile: endTile makes a coloured cell when true, a stencil when false.
-    bool _tileSetColor;
 
     /**
     Begin defining a tiling pattern by drawing it with the canvas API: everything drawn until `endTile` goes into
@@ -637,11 +623,10 @@ private:
         _pdfFillStyle = Brush.init;
         _pdfStrokeStyle = Brush.init;
         _isSetDashPattern = false;
-        _tileSetColor = false; // until a style setter runs inside this tile, it is a stencil cell
     }
 
-    /// Finish the tile started by beginTile and install it as the current fill pattern. A cell that set its own
-    /// colours keeps them (PaintType 1); one that set none is tinted with the contour's colours at paint time.
+    /// Finish the tile started by beginTile and install it as the current fill pattern, tinted with the colours of
+    /// the shape filled with it.
     public override void endTile()
     {
         assert(_inTile, "endTile called without a matching beginTile");
@@ -664,55 +649,40 @@ private:
         if (cell.width <= 0 || cell.height <= 0 || tileContent.length == _tilePrimedLength)
             return; // degenerate or empty cell: the page keeps the fill it already had
 
-        installPattern(cell, !_tileSetColor);
+        installPattern(cell);
     }
 
     /// Register `cell` as the pattern the next painted shape fills with; nothing is emitted yet (see
-    /// emitActivePattern). A coloured cell is registered directly. A stencil cell is kept only as a source, and the
-    /// PaintType 1 pattern carrying the contour's colours is built at paint time: viewers disagree about the
-    /// PaintType 2 tint/base-space mechanism (Ghostscript rejects the inline "[/Pattern [/DeviceRGB]] cs" operand,
-    /// PDF.js crashes on a bare "/Pattern cs" with no base), so the colour is baked into the cell instead.
-    /// Params:
-    ///     isStencil = true when the cell carries no colours of its own and takes the contour's two colours at
-    ///                 paint time; false bakes the cell's own colours into a PaintType 1 pattern.
-    void installPattern(TilingCell cell, bool isStencil)
+    /// emitActivePattern). The cell is kept only as a source, and the PaintType 1 pattern carrying the contour's
+    /// colours is built at paint time: viewers disagree about the PaintType 2 tint/base-space mechanism
+    /// (Ghostscript rejects the inline "[/Pattern [/DeviceRGB]] cs" operand, PDF.js crashes on a bare
+    /// "/Pattern cs" with no base), so the colour is baked into the cell instead.
+    void installPattern(TilingCell cell)
     {
-        // endTile only calls this for a cell that has content and positive dimensions.
-        if (!isStencil)
+        int src = stencilSourceIndex(cell); // endTile only gets here for a cell with size and content
+        if (src < 0)
         {
-            _activePattern = findOrAddPattern(cell);
-            _activeStencilSource = -1;
+            _stencilSources ~= cell;
+            src = cast(int)_stencilSources.length - 1;
         }
-        else
-        {
-            int src = stencilSourceIndex(cell);
-            if (src < 0)
-            {
-                _stencilSources ~= cell;
-                src = cast(int)_stencilSources.length - 1;
-            }
-            _activeStencilSource = src;
-            _activePattern = -1;
-        }
+        _activeStencilSource = src;
 
         // The concrete pattern is picked at paint time, so emit nothing here.
         _pdfFillStyle = Brush.init;
     }
 
-    /// Emit the colour-space selection and the (tinted, for a stencil) pattern operands for the active tiling
-    /// fill, using the contour's colours. Called right before each painted shape.
+    /// Emit the colour-space selection and the tinted pattern operands for the active tiling fill, using the
+    /// contour's colours. Called right before each painted shape.
     void emitActivePattern()
     {
         // A cell being defined draws with plain colours: the pattern installed on the page is not part of the
         // cell's own content.
-        if (_inTile || !fillIsPattern())
+        if (_inTile || _activeStencilSource < 0)
             return;
 
-        // A coloured cell paints as-is; a stencil cell has its PaintType 1 variant built here, from the contour's
-        // current fill colour (rg, for filled cell geometry) and stroke colour (RG, for stroked cell geometry).
-        int paint = _activePattern;
-        if (_activeStencilSource >= 0)
-            paint = findOrAddTintedPattern(_activeStencilSource,
+        // The PaintType 1 variant is built here, from the contour's current fill colour (rg, for filled cell
+        // geometry) and stroke colour (RG, for stroked cell geometry).
+        int paint = findOrAddTintedPattern(_activeStencilSource,
                                            _fillStyle.toRGBAColor(), _strokeStyle.toRGBAColor());
 
         // Register the pattern on this page's resources so the reference below resolves.
@@ -747,8 +717,8 @@ private:
     {
         object_id id;         // the pattern object id (dictionary + content stream in one object)
         string pdfName;       // name used in content streams and page resources, e.g. "Pattern1"
-        TilingCell cell;      // the (normalized, coloured) cell this pattern paints with
-        int stencilSource;    // index into _stencilSources if this is a baked tint of that source; -1 if natively coloured
+        TilingCell cell;      // the cell, with the contour's colours baked in
+        int stencilSource;    // index into _stencilSources of the cell this variant was baked from
     }
 
     PatternDesc[] _patterns;
@@ -756,24 +726,6 @@ private:
     // tinted PaintType 1 variants built at paint time (findOrAddTintedPattern); kept apart from _patterns so
     // that no orphan pattern is ever emitted.
     TilingCell[] _stencilSources;
-
-    /// Index in `_patterns` of an existing pattern identical to `cell`, or of a new one. Only natively coloured
-    /// cells are registered here; a stencil cell is kept apart as a source (see findOrAddTintedPattern).
-    int findOrAddPattern(TilingCell cell)
-    {
-        foreach (int i, ref p; _patterns)
-            if (p.stencilSource == -1 && p.cell.width == cell.width && p.cell.height == cell.height
-                && p.cell.content == cell.content)
-                return i;
-
-        PatternDesc p;
-        p.id = _pool.allocateObjectId();
-        p.pdfName = format("Pattern%d", _patterns.length + 1);
-        p.cell = cell;
-        p.stencilSource = -1; // natively coloured cell, not derived from a stencil source
-        _patterns ~= p;
-        return cast(int)_patterns.length - 1;
-    }
 
     /// Index in `_stencilSources` of an existing stencil source identical to `cell`, or -1 if there is none.
     int stencilSourceIndex(TilingCell cell)
@@ -870,23 +822,26 @@ private:
 
     unittest
     {
-        // A tile defined with the canvas API must: (1) not leak its operators into the page stream,
-        // (2) keep the page's own drawing intact around it, and (3) emit a colour operator inside the
-        // pattern even when that colour equals the page's current one (the enter-cache-flush requirement).
+        // A tile defined with the canvas API must not leak its operators into the page stream, must keep the
+        // page's own drawing intact around it, and must re-emit into the cell state that is already current on
+        // the page (the enter-cache-flush requirement).
         auto doc = new PDFDocument(100, 100);
         doc.beginPage();
 
-        // Page currently fills with red. If the caches were not flushed on tile entry, a red tile fill
-        // would be elided and never appear in the pattern stream.
-        doc.fillStyle(brush(255, 0, 0));
-        doc.fillRect(0, 0, 10, 10);
+        // The page dashes like this. If the dash cache were not flushed on tile entry, the cell's identical dash
+        // pattern would be elided and never appear in the cell's stream.
+        doc.setLineDash([2, 1]);
+        doc.strokeStyle(brush(255, 0, 0));
+        doc.strokeRect(0, 0, 10, 10);
 
         doc.beginTile(4, 4);
-        doc.fillStyle(brush(255, 0, 0)); // same colour as the page -> must still be re-emitted in the tile
-        doc.fillRect(0, 0, 2, 2);        // top-left square of a checkerboard cell
+        doc.setLineDash([2, 1]); // same dash as the page -> must still be re-emitted in the cell
+        doc.beginPath(0, 0);
+        doc.lineTo(4, 4);
+        doc.stroke();
         doc.endTile();
 
-        // Paint a shape with the (coloured) pattern so its colour-space selection is emitted at paint time.
+        // Paint a shape with the pattern so its colour-space selection is emitted at paint time.
         doc.beginPath(20, 20);
         doc.lineTo(35, 20);
         doc.lineTo(35, 35);
@@ -910,9 +865,12 @@ private:
         // wrong physical size (10 units = 10 points ~ 3.5mm instead of 10mm), diverging from SVG/HTML output.
         assert(pdf.indexOf("Matrix[2.83465 0 0 2.83465 0 0]") >= 0);
 
-        // The tile's red fill and the page's blue fill both appear as distinct colour operators: proof that
-        // neither buffer leaked into the other and that the enter/exit cache resets forced re-emission.
-        assert(pdf.indexOf("1 0 0 rg") >= 0); // red (page AND tile each emit it, dedup is per-buffer)
+        // The dash pattern appears twice, once for the page and once inside the cell: neither buffer leaked into
+        // the other, and the entry cache reset forced the cell to re-emit it.
+        ptrdiff_t firstDash = pdf.indexOf("[2.000000 1.000000]");
+        assert(firstDash >= 0, "page dash pattern missing");
+        assert(pdf.indexOf("[2.000000 1.000000]", firstDash + 1) > firstDash,
+               "the cell did not re-emit the dash pattern");
         assert(pdf.indexOf("0 0 1 rg") >= 0); // blue (page, after the tile)
 
         // The page must not have been corrupted by the swap: it still ends with the trailer/xref.
@@ -1004,9 +962,9 @@ private:
 
     unittest
     {
-        // A coloured (PaintType 1) tiling pattern painted after a semi-transparent shape must not inherit that
-        // shape's fill alpha. PDF keeps /ca as a page-global ExtGState, so without asserting an opaque non-stroke
-        // alpha at paint time the tile would render transparent in PDF while SVG bakes each cell colour opaque.
+        // A tiling pattern painted after a semi-transparent shape must not inherit that shape's fill alpha: PDF
+        // keeps /ca as a page-global ExtGState, so without asserting an opaque non-stroke alpha at paint time the
+        // tile would render transparent, while SVG bakes every cell colour opaque.
         auto doc = new PDFDocument(100, 100);
         doc.beginPage();
 
@@ -1014,44 +972,41 @@ private:
         doc.fillRect(0, 0, 10, 10);
 
         doc.beginTile(6, 6);
-        doc.fillStyle("purple");            // coloured cell (its own colour -> PaintType 1)
-        doc.fillRect(0, 0, 3, 3);
+        doc.fillRect(0, 0, 3, 3);            // cell geometry only, the colour comes from the contour
         doc.endTile();
 
         doc.beginPath(20, 20);
         doc.lineTo(50, 20);
         doc.lineTo(50, 50);
         doc.closePath();
-        doc.fillAndStroke();                // paints the coloured pattern; must be opaque, not ca=0.5
+        doc.fillAndStroke();                // paints the pattern; must be opaque, not ca=0.5
         doc.endPage();
 
         string pdf = cast(string) doc.bytes;
 
         ptrdiff_t scnPos = pdf.indexOf("/Pattern1 scn");
-        assert(scnPos >= 0, "coloured pattern was not emitted at paint time");
+        assert(scnPos >= 0, "pattern was not emitted at paint time");
         // Right after the pattern name comes an opaque (ca=1 -> /Tff) alpha operator, not the leaked 0.5 (/T80).
         ptrdiff_t tailRel = pdf[scnPos .. $].indexOf("/Tff gs");
-        assert(tailRel >= 0 && tailRel < 16, "coloured pattern paint did not assert an opaque fill alpha");
+        assert(tailRel >= 0 && tailRel < 16, "pattern paint did not assert an opaque fill alpha");
         // And no /T80 (ca=0.5) operator sits between the scn and the paint operator B.
         ptrdiff_t bRel = pdf[scnPos .. $].indexOf("B");
         ptrdiff_t t80Rel = pdf[scnPos .. $].indexOf("/T80 gs");
-        assert(!(t80Rel >= 0 && bRel >= 0 && t80Rel < bRel), "coloured pattern inherited the earlier semi-transparent alpha");
+        assert(!(t80Rel >= 0 && bRel >= 0 && t80Rel < bRel), "the pattern inherited the earlier semi-transparent alpha");
     }
 
     unittest
     {
         // What the page fills with is page-level install state: a cell that endTile abandons (degenerate or empty)
-        // must leave it alone, even though the cell chose colours of its own while it was being drawn.
+        // must leave it alone, even though the cell drew into itself.
         auto doc = new PDFDocument(100, 100);
         doc.beginPage();
 
-        doc.beginTile(4, 4); // a coloured cell: registered as a pattern immediately
-        doc.fillStyle("purple");
+        doc.beginTile(4, 4); // installed as the pattern the page now fills with
         doc.fillRect(0, 0, 3, 3);
         doc.endTile();
 
-        doc.beginTile(0, 4); // abandoned at the size guard, after choosing a colour inside itself
-        doc.fillStyle("blue");
+        doc.beginTile(0, 4); // abandoned at the size guard, after drawing into itself
         doc.fillRect(0, 0, 2, 2);
         doc.endTile();
 
@@ -1077,8 +1032,6 @@ private:
         assert(first >= 0, "an abandoned cell dropped the pattern installed on the page");
         assert(pdf.indexOf("/Pattern1 scn", first + 1) >= 0, "the second shape no longer filled with that pattern");
         assert(pdf.indexOf("Pattern2") < 0, "an abandoned cell registered a pattern anyway");
-        // The colour chosen inside the abandoned cell stays inside it: it never becomes the page's fill colour.
-        assert(pdf.indexOf("0 0 1 rg") < 0, "a colour chosen inside an abandoned cell leaked to the page");
     }
 
     // </tiling patterns>
@@ -1479,8 +1432,7 @@ private:
 
         _pdfFillStyle = Brush(0, 0, 0);
         _pdfStrokeStyle = Brush(0, 0, 0);
-        _activePattern = -1; // a new page starts in DeviceRGB, no tiling pattern carries over
-        _activeStencilSource = -1;
+        _activeStencilSource = -1; // a new page starts in DeviceRGB, no tiling pattern carries over
 
         // Restore existing state (Note: not necessary the first page, should be cached).
         fillStyle(_fillStyle);
