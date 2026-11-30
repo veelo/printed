@@ -103,18 +103,17 @@ public:
         st.currentFill = brush.toSVGColor();
         if (_inTile)
         {
-            // Inside a cell the colour belongs to the cell being defined: it is used for the cell's geometry, it
-            // marks the cell as coloured (rather than stencil), and it must not disturb the page's fill.
+            // Inside a cell the colour belongs to the cell: it paints the cell's geometry and marks the cell as
+            // coloured rather than stencil.
             _tileFillColor = st.currentFill;
             _tileSetColor = true;
         }
         else
         {
-            // An explicit fill style supersedes the installed fill pattern, mirroring how the PDF backend clears
-            // its "fill is a pattern" flag when a real colour is set: effectiveFill() ranks the installed pattern
-            // above st.currentFill, so without this a solid fill would be unreachable once a tile is installed.
-            _patternFill = null;            // the coloured-pattern reference
-            _stencilCell = StencilCell.init; // and the parked cell: empty content == no stencil installed
+            // An explicit colour supersedes any installed fill pattern: effectiveFill() ranks the pattern above
+            // st.currentFill.
+            _patternFill = null;
+            _stencilCell = StencilCell.init;
         }
     }
 
@@ -128,8 +127,8 @@ public:
         st.currentStroke = brush.toSVGColor();
         if (_inTile)
         {
-            _tileSetColor = true;     // a colour was chosen inside the tile -> bake it (coloured semantics)
-            _tileStrokeColor = st.currentStroke; // and use it for paths emitted into the tile
+            _tileSetColor = true;                // an explicit colour makes the cell coloured, not stencil
+            _tileStrokeColor = st.currentStroke; // and paints the geometry emitted into the cell
         }
     }
 
@@ -139,13 +138,9 @@ public:
     }
 
     /**
-    Begin defining a tiling pattern by drawing it with the canvas API.
-
-    SVG supports tiling natively via `<pattern>` in `<defs>`, and hatching maps cleanly onto it because each
-    `stroke()` emits a self-contained `<path>` element. So `beginTile` parks the page buffer and starts a fresh
-    one; every stroke drawn before `endTile` lands in that buffer and becomes the pattern's content. Unlike PDF,
-    no coordinate transform is primed: SVG's user space is already y-down with millimetre units (the page only
-    applies a translate for multi-page stacking), which matches the canvas convention the hatch geometry uses.
+    Begin defining a tiling pattern by drawing with the canvas API: everything drawn until `endTile` goes into the
+    cell's own markup buffer, which endTile registers as an SVG `<pattern>` in `<defs>`. The page is in millimetres
+    with y increasing downwards, the same convention as the cell, so no transform has to be primed.
     Params:
         widthMm = Cell width in millimeters.
         heightMm = Cell height in millimeters.
@@ -155,28 +150,21 @@ public:
         assert(!_inTile, "nested tiles are not supported");
         _inTile = true;
 
-        // Park the page buffer and start a fresh one that will hold the pattern's content.
         _parkedBytes = _bytes;
         _bytes = null;
         _tileWidthMm = widthMm;
         _tileHeightMm = heightMm;
         save();
-        _tileStackLength = _stateStack.length; // floor: restore() inside the tile may not pop this frame
+        _tileStackLength = _stateStack.length; // a restore() inside the cell may not pop this frame
 
-        // `fillRect`/`stroke()` read these fields when they emit each element. A PDF tile stream starts from a
-        // fresh graphics state (default black fill/stroke, width 1, no dash), so prime the same defaults here
-        // for parity — except that stencil geometry gets a sentinel colour instead of black: filled paths keep
-        // `fill="__stencil_fill__"` and stroked paths `stroke="__stencil__"`, both replaced by the contour's
-        // respective colour at paint time (see effectiveFill/bakeStencilColors). `openedNestedGroups` is
-        // deliberately *not* reset: it counts markup already emitted, it is not paint state.
+        // A PDF tile stream starts from a fresh graphics state, so prime the same defaults here for parity.
+        // openedNestedGroups counts markup already emitted, it is not paint state, so it survives.
         const openedNestedGroups = st.openedNestedGroups;
         st = State.init;
         st.openedNestedGroups = openedNestedGroups;
 
-        // Decide coloured vs stencil lazily: unless a colour is set inside the tile (see fillStyle/strokeStyle),
-        // the tile geometry is emitted with sentinel colours that are replaced by the contour's fill/stroke
-        // colours at paint time (stencil). If a colour *is* set, _tileStrokeColor/_tileFillColor become that
-        // colour and it is baked as-is.
+        // Cell geometry is emitted with sentinel colours and painted with the contour's colours at paint time,
+        // unless a colour is set inside the cell, which makes it a coloured cell.
         _tileSetColor = false;
         _tileStrokeColor = stencilStrokePlaceholder;
         _tileFillColor = stencilFillPlaceholder;
@@ -188,14 +176,12 @@ public:
         assert(_inTile, "endTile called without a matching beginTile");
         assert(_stateStack.length == _tileStackLength, "save()/restore() inside a tile must be balanced");
 
-        // Pop the frame beginTile pushed: this reinstates the page's fill/stroke/line-width/dash and closes any
-        // `<g>` opened by translate/scale/rotate inside the cell. Do it *before* swapping the buffer back, so
-        // those closings belong to the pattern content and not to the page.
+        // Pop beginTile's frame before swapping the buffer back, so the `<g>` closings it produces (from a
+        // translate/scale/rotate inside the cell) belong to the pattern and not to the page.
         _tileStackLength = 0;
         _inTile = false;
         restore();
 
-        // Lift the pattern content out of _bytes and restore the parked page buffer.
         string tileContent = cast(string) _bytes;
         _bytes = _parkedBytes;
         _parkedBytes = null;
@@ -205,14 +191,11 @@ public:
 
         if (!_tileSetColor)
         {
-            // Defer registration: keep the raw cell, placeholders still in it, so that at paint time the contour's
-            // fill and stroke colours can be baked into it and one <pattern> registered per distinct colour pair —
-            // a single <pattern> cannot change its baked stroke per referencing shape, and currentColor inside
-            // pattern content does not inherit from the referencing element in most renderers (it falls back to
-            // black).
-            // Parking a non-empty cell *is* the "a stencil pattern is installed" state: effectiveFill() keys off it.
+            // Park the cell with its sentinels still in it and register it at paint time, per contour colour pair:
+            // one <pattern> cannot vary its baked colours per referencing shape, and currentColor inside pattern
+            // content does not inherit from the referencing element in most renderers.
             _stencilCell = StencilCell(_tileWidthMm, _tileHeightMm, tileContent);
-            _patternFill = null; // resolved lazily in effectiveFill() at paint time
+            _patternFill = null;
             return;
         }
 
@@ -220,9 +203,8 @@ public:
         if (patternId.length == 0)
             return;
 
-        // The next filled shape paints with this pattern.
-        // Keep it separate from `_currentFill` so the logical colour survives: an explicit `fillStyle` or a new
-        // page clears the pattern, matching the PDF backend rather than leaking `url(#..)` into later drawing.
+        // Keep the pattern apart from `_currentFill` so the logical colour survives: an explicit `fillStyle` or a
+        // new page clears the pattern instead of leaking `url(#..)` into later drawing.
         _patternFill = format(`url(#%s)`, patternId);
         _stencilCell = StencilCell.init; // supersedes any stencil cell: an empty cell means none is installed
     }
@@ -458,9 +440,8 @@ private:
     ubyte[] _bytes;
     RenderOptions _options;
 
-    // When a tiling pattern has been installed by endTile, this holds its `url(#..)` reference and is used as
-    // the fill for subsequent painted shapes; it is cleared by an explicit `fillStyle` or at page start so the
-    // pattern never leaks into unrelated drawing (mirrors PDF's _fillStyleIsPattern handling).
+    // The `url(#..)` reference of the pattern installed by endTile: the fill for subsequent painted shapes,
+    // cleared by an explicit `fillStyle` or at page start so it cannot leak into unrelated drawing.
     string _patternFill;
 
     int _numberOfPage = 1;
@@ -469,30 +450,23 @@ private:
 
     string _currentPath;
 
-    // Tiling (see beginTile/endTile): the page buffer parked while a tile is defined, its dimensions, and
-    // whether one is being defined at all. Patterns collected for <defs>, deduplicated by content.
+    // Tiling (see beginTile/endTile): the page buffer parked while a cell is defined, and the cell's size.
     ubyte[] _parkedBytes;
     float _tileWidthMm, _tileHeightMm;
     bool _inTile;
 
-    // A tile cell runs inside its own state-stack frame (beginTile pushes it, endTile pops it) so the page's
-    // fill/stroke/line-width/dash survive the fresh-state defaults the cell is primed with. _tileStackLength is
-    // the stack length just after that push (0 when no tile is open) and acts as the floor a user restore()
-    // inside the tile may not pop.
+    // beginTile pushes a state-stack frame that endTile pops, so the page's paint state survives the fresh
+    // defaults the cell is primed with; this is the stack length just after that push, the floor a restore()
+    // inside the cell may not pop.
     size_t _tileStackLength;
 
-    // Coloured-vs-stencil detection for the tile being defined (see beginTile/endTile): _tileSetColor becomes
-    // true when fillStyle/strokeStyle is called inside the tile. _tileStrokeColor/_tileFillColor are the colours
-    // used by paths emitted into the tile: sentinel placeholders until an explicit colour is set, then that
-    // colour. Placeholders mark stencil geometry whose real colour is baked at paint time.
+    // The colours used by geometry emitted into the cell: sentinel placeholders while it is a stencil, an
+    // explicit colour once one is set inside it.
     bool _tileSetColor;
     string _tileStrokeColor = stencilStrokePlaceholder;
     string _tileFillColor = stencilFillPlaceholder;
-    // The stencil cell currently installed as the page's fill: the raw cell captured by endTile, still carrying
-    // the placeholder colours, plus its size. The actual <pattern> is registered lazily at paint time with the
-    // placeholders replaced by the contour's colours, so each distinct contour colour gets its own pattern (a
-    // single <pattern> cannot change its baked stroke per shape). This is the SVG twin of an entry in the PDF
-    // backend's `_stencilSources`: an uncoloured cell kept apart from the patterns that are really registered.
+    // A captured cell kept apart from the registered patterns: its placeholders are replaced with the contour's
+    // colours and only then is the <pattern> registered, so every distinct colour pair gets its own pattern.
     struct StencilCell
     {
         float  width;   // cell width in millimeters
@@ -500,16 +474,12 @@ private:
         string content; // the captured markup of one cell, placeholders still in it
     }
     StencilCell _stencilCell;
-    // An empty cell *is* the state "no stencil pattern is installed": every site that installs a coloured pattern
-    // or a plain colour clears the whole _stencilCell, so no separate flag is needed and a stale cell can never
-    // be mistaken for an installed stencil.
+    // An empty cell is the state "no stencil installed": every site that installs a pattern or a colour clears it.
     bool patternIsStencil() => _stencilCell.content.length > 0;
 
-    /// Sentinel placed as the stroke of stencil tile paths; replaced with the contour colour at paint time. Chosen
-    /// so it can never collide with a real SVG colour string produced by Brush.toSVGColor()/named colours.
+    // Sentinels on stencil geometry, replaced by the contour's colours at paint time; chosen so they cannot
+    // collide with a colour string from Brush.toSVGColor() or with a named colour.
     enum string stencilStrokePlaceholder = "__stencil__";
-    /// Sentinel placed as the fill of stencil tile geometry (e.g. checkerboard squares drawn with fillRect);
-    /// replaced with the contour's fill colour at paint time, mirroring the stroke placeholder above.
     enum string stencilFillPlaceholder = "__stencil_fill__";
 
     static struct PatternSVGInfo
@@ -620,11 +590,8 @@ private:
     /// the SVG embedding of that font.
     FontSVGInfo[OpenTypeFont] _fontSVGInfos;
 
-    /// The fill reference used by the next painted shape: a tiling pattern's `url(#..)` when one is active,
-    /// otherwise the current solid colour. Mirrors the PDF backend's "_fillStyleIsPattern".
-    /// For a stencil tile the pattern is registered lazily here (at paint time) with its sentinel colours replaced
-    /// by the contour's fill and stroke colours, so filled geometry follows the contour's fill colour and stroked
-    /// geometry its stroke colour, instead of defaulting to black. Mirrors the PDF backend baking "rg"/"RG" tints.
+    /// The fill for the next painted shape: the active pattern's `url(#..)`, or the current solid colour. A
+    /// stencil pattern is registered here, at paint time, with its sentinels replaced by the contour's colours.
     string effectiveFill()
     {
         if (patternIsStencil())
@@ -633,9 +600,7 @@ private:
         return _patternFill.length ? _patternFill : st.currentFill;
     }
 
-    /// Replace the sentinels in a stencil cell's content: filled geometry gets `fillColor`, stroked geometry
-    /// `strokeColor`. The result is deduplicated by registerPattern, giving one <pattern> per distinct colour
-    /// pair.
+    /// Replace the sentinels in a stencil cell: filled geometry gets `fillColor`, stroked geometry `strokeColor`.
     string bakeStencilColors(string content, string fillColor, string strokeColor)
     {
         import std.array : replace;
