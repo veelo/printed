@@ -1,7 +1,7 @@
 /**
 SVG renderer.
 
-Copyright: Guillaume Piolat 2018.
+Copyright: Guillaume Piolat 2018-2026.
 License:   $(LINK2 http://www.boost.org/LICENSE_1_0.txt, Boost License 1.0)
 */
 module printed.canvas.svgrender;
@@ -41,7 +41,7 @@ public:
         _pageHeightMm = pageHeightMm;
         _options = options;
 
-        _stateStack = [ State(0) ];
+        _stateStack = [ State.init ];
         beginPage();
     }
 
@@ -68,8 +68,7 @@ public:
     override void save()
     {
         assert(_tileDepth == 0, "cannot save()/restore() while defining a tile (beginTile/endTile)");
-        _stateStack ~= State(currentOpenedNestedGroups() + 1);
-        output("<g>");
+        _stateStack ~= st;
     }
 
     /// Restore the graphical contect: transformation matrices.
@@ -79,9 +78,9 @@ public:
         // if you crash here => too much restore() without save()
         assert(_stateStack.length > 1);
 
-        int nestedGroupsBefore = currentOpenedNestedGroups();
+        int nestedGroupsBefore = st.openedNestedGroups;
         _stateStack = _stateStack[0..$-1]; // pop
-        int nestedGroupsAfter = currentOpenedNestedGroups();
+        int nestedGroupsAfter = st.openedNestedGroups;
 
         for (int n = nestedGroupsBefore; n > nestedGroupsAfter; --n)
         {
@@ -100,9 +99,9 @@ public:
 
     override void fillStyle(Brush brush)
     {
-        _currentFill = brush.toSVGColor();
+        st.currentFill = brush.toSVGColor();
         if (_tileDepth > 0)
-            _tileFillColor = _currentFill; // use it for filled geometry emitted into the tile
+            _tileFillColor = st.currentFill; // use it for filled geometry emitted into the tile
         // An explicit fill style supersedes any tiling pattern installed by endTile, mirroring how the PDF
         // backend clears its "fill is a pattern" flag when a real colour is set. Clear both the coloured-pattern
         // reference and any pending stencil cell so neither leaks into later page drawing.
@@ -123,11 +122,11 @@ public:
 
     override void strokeStyle(Brush brush)
     {
-        _currentStroke = brush.toSVGColor();
+        st.currentStroke = brush.toSVGColor();
         if (_tileDepth > 0)
         {
             _tileSetColor = true;     // a colour was chosen inside the tile -> bake it (coloured semantics)
-            _tileStrokeColor = _currentStroke; // and use it for paths emitted into the tile
+            _tileStrokeColor = st.currentStroke; // and use it for paths emitted into the tile
         }
     }
 
@@ -166,16 +165,16 @@ public:
         // respective colour at paint time (see effectiveFill/bakeStencilColors). The page's own values are saved
         // and restored in endTile, mirroring how the PDF backend keeps its logical styles untouched across
         // beginTile/endTile.
-        _savedFill = _currentFill;
-        _savedStroke = _currentStroke;
-        _savedLineWidth = _currentLineWidth;
-        _savedDashSegments = _dashSegments;
-        _savedDashOffset = _dashOffset;
-        _currentFill = "#000";
-        _currentStroke = "#000";
-        _currentLineWidth = 1;
-        _dashSegments = [];
-        _dashOffset = 0f;
+        _savedFill = st.currentFill;
+        _savedStroke = st.currentStroke;
+        _savedLineWidth = st.currentLineWidth;
+        _savedDashSegments = st.dashSegments;
+        _savedDashOffset = st.dashOffset;
+        st.currentFill = "#000";
+        st.currentStroke = "#000";
+        st.currentLineWidth = 1;
+        st.dashSegments = [];
+        st.dashOffset = 0f;
 
         // Decide coloured vs stencil lazily: unless a colour is set inside the tile (see fillStyle/strokeStyle),
         // the tile geometry is emitted with sentinel colours that are replaced by the contour's fill/stroke
@@ -203,11 +202,11 @@ public:
         bool patternIsStencil = !_tileSetColor;
 
         // Restore the page's paint settings that beginTile temporarily replaced with fresh-state defaults.
-        _currentFill = _savedFill;
-        _currentStroke = _savedStroke;
-        _currentLineWidth = _savedLineWidth;
-        _dashSegments = _savedDashSegments;
-        _dashOffset = _savedDashOffset;
+        st.currentFill = _savedFill;
+        st.currentStroke = _savedStroke;
+        st.currentLineWidth = _savedLineWidth;
+        st.dashSegments = _savedDashSegments;
+        st.dashOffset = _savedDashOffset;
 
         if (_tileWidthMm <= 0 || _tileHeightMm <= 0 || tileContent.length == 0)
             return; // degenerate/empty cell: keep the current fill rather than install a broken pattern
@@ -240,29 +239,29 @@ public:
     override void setLineDash(float[] segments = [])
     {
         if (isValidLineDashPattern(segments))
-            _dashSegments = normalizeLineDashPattern(segments);
+            st.dashSegments = normalizeLineDashPattern(segments);
     }
 
     override float[] getLineDash()
     {
-        return _dashSegments.dup;
+        return st.dashSegments.dup;
     }
 
     override void lineDashOffset(float offset)
     {
-        _dashOffset = offset;
+        st.dashOffset = offset;
     }
 
     override float lineDashOffset()
     {
-        return _dashOffset;
+        return st.dashOffset;
     }
 
     override void fillRect(float x, float y, float width, float height)
     {
         // Inside a tile, filled geometry takes the tile's fill colour: a sentinel for a stencil cell (baked at
         // paint time), or the explicit colour set inside the tile. On the page it paints with _currentFill.
-        string fillColor = _tileDepth > 0 ? _tileFillColor : _currentFill;
+        string fillColor = _tileDepth > 0 ? _tileFillColor : st.currentFill;
         output(format(`<rect x="%s" y="%s" width="%s" height="%s" fill="%s"/>`,
                       convertFloatToText(x), convertFloatToText(y), convertFloatToText(width), convertFloatToText(height), fillColor));
     }
@@ -271,10 +270,8 @@ public:
     {
         output(format(`<rect x="%s" y="%s" width="%s" height="%s" stroke="%s" stroke-width="%s" stroke-dasharray="%-(%f %)" stroke-dashoffset="%f" fill="none"/>`,
                       convertFloatToText(x), convertFloatToText(y), convertFloatToText(width), convertFloatToText(height), 
-                      _currentStroke, convertFloatToText(_currentLineWidth), _dashSegments, _dashOffset));
+                      st.currentStroke, convertFloatToText(st.currentLineWidth), st.dashSegments, st.dashOffset));
     }
-
-
 
     override TextMetrics measureText(const(char)[] text)
     {
@@ -349,7 +346,7 @@ public:
         }
 
         output(format(`<text x="%s" y="%s" font-family="%s" font-size="%s" fill="%s" text-anchor="%s">%s</text>`,
-                      convertFloatToText(x), convertFloatToText(y + textBaselineInMm), svgFamilyName, convertFloatToText(_fontSize), _currentFill, textAnchor, text));
+                      convertFloatToText(x), convertFloatToText(y + textBaselineInMm), svgFamilyName, convertFloatToText(_fontSize), st.currentFill, textAnchor, text));
         // TODO escape XML sequences in text
     }
 
@@ -360,7 +357,7 @@ public:
 
     override void lineWidth(float width)
     {
-        _currentLineWidth = width;
+        st.currentLineWidth = width;
     }
 
     override void lineTo(float dx, float dy)
@@ -378,18 +375,18 @@ public:
     {
         // Inside a tile, use the tile's resolved stroke colour: the sentinel for a stencil (replaced by the
         // contour colour at paint time), or the explicit colour baked if one was set.
-        string strokeColor = _tileDepth > 0 ? _tileStrokeColor : _currentStroke;
-        output(format(`<path d="%s" fill="none" stroke="%s" stroke-width="%s" stroke-dasharray="%-(%f %)" stroke-dashoffset="%f"/>`, _currentPath, strokeColor, convertFloatToText(_currentLineWidth), _dashSegments, _dashOffset));
+        string strokeColor = _tileDepth > 0 ? _tileStrokeColor : st.currentStroke;
+        output(format(`<path d="%s" fill="none" stroke="%s" stroke-width="%s" stroke-dasharray="%-(%f %)" stroke-dashoffset="%f"/>`, _currentPath, strokeColor, convertFloatToText(st.currentLineWidth), st.dashSegments, st.dashOffset));
     }
 
     override void fillAndStroke()
     {
-        output(format(`<path d="%s" fill="%s" stroke="%s" stroke-width="%s" stroke-dasharray="%-(%f %)" stroke-dashoffset="%f"/>`, _currentPath, effectiveFill(), _currentStroke, convertFloatToText(_currentLineWidth), _dashSegments, _dashOffset));
+        output(format(`<path d="%s" fill="%s" stroke="%s" stroke-width="%s" stroke-dasharray="%-(%f %)" stroke-dashoffset="%f"/>`, _currentPath, effectiveFill(), st.currentStroke, convertFloatToText(st.currentLineWidth), st.dashSegments, st.dashOffset));
     }
 
     override void fillAndStrokeWinding()
     {
-        output(format(`<path d="%s" fill="%s" fill-rule="nonzero" stroke="%s" stroke-width="%s" stroke-dasharray="%-(%f %)" stroke-dashoffset="%f"/>`, _currentPath, effectiveFill(), _currentStroke, convertFloatToText(_currentLineWidth), _dashSegments, _dashOffset));
+        output(format(`<path d="%s" fill="%s" fill-rule="nonzero" stroke="%s" stroke-width="%s" stroke-dasharray="%-(%f %)" stroke-dashoffset="%f"/>`, _currentPath, effectiveFill(), st.currentStroke, convertFloatToText(st.currentLineWidth), st.dashSegments, st.dashOffset));
     }
 
     override void closePath()
@@ -430,20 +427,20 @@ public:
     override void scale(float x, float y)
     {
         output(format(`<g transform="scale(%s %s)">`, convertFloatToText(x), convertFloatToText(y)));
-        currentState().openedNestedGroups += 1;
+        st.openedNestedGroups += 1;
     }
 
     override void translate(float dx, float dy)
     {
         output(format(`<g transform="translate(%s %s)">`, convertFloatToText(dx), convertFloatToText(dy)));
-        currentState().openedNestedGroups += 1;
+        st.openedNestedGroups += 1;
     }
 
     override void rotate(float angle)
     {
         float angleInDegrees = (angle * 180) / PI;
         output(format(`<g transform="rotate(%s)">`, convertFloatToText(angleInDegrees)));
-        currentState().openedNestedGroups += 1;
+        st.openedNestedGroups += 1;
     }
 
     override void drawImage(Image image, float x, float y)
@@ -470,21 +467,16 @@ private:
     ubyte[] _bytes;
     RenderOptions _options;
 
-    string _currentFill = "#000";
     // When a tiling pattern has been installed by endTile, this holds its `url(#..)` reference and is used as
     // the fill for subsequent painted shapes; it is cleared by an explicit `fillStyle` or at page start so the
     // pattern never leaks into unrelated drawing (mirrors PDF's _fillStyleIsPattern handling).
     string _patternFill;
-    string _currentStroke = "#000";
-    float _currentLineWidth = 1;
 
     int _numberOfPage = 1;
     float _pageWidthMm;
     float _pageHeightMm;
 
     string _currentPath;
-    float[] _dashSegments = [];
-    float _dashOffset = 0f;
 
     // Tiling (see beginTile/endTile): the page buffer parked while a tile is defined, its dimensions, and how
     // deep we are (0 = drawing on the page). Patterns collected for <defs>, deduplicated by content.
@@ -540,21 +532,35 @@ private:
     TextAlign _textAlign = TextAlign.start;
     TextBaseline _textBaseline = TextBaseline.alphabetic;
 
+    // Hold state that can be `save`/`restore`.
     static struct State
     {
-        int openedNestedGroups; // Number of opened <g> at the point `save()` is called.
+        // Note: State.init is the default value of the stack top
+
+        /// Number of opened <g> currently.
+        int openedNestedGroups  = 0; 
+
+        /// Current fill style.
+        string currentFill      = "#000";
+
+        /// Current stroke style.
+        string currentStroke    = "#000";
+
+        /// Current line width.
+        float currentLineWidth  = 1;
+
+        /// Current dash pattern.
+        float[] dashSegments    = [];
+        float dashOffset        = 0f;
     }
     State[] _stateStack;
 
+    // return ref to current state
+    alias st = currentState;
     ref State currentState()
     {
         assert(_stateStack.length > 0);
         return _stateStack[$-1];
-    }
-
-    int currentOpenedNestedGroups()
-    {
-        return _stateStack[$-1].openedNestedGroups;
     }
 
     void output(ubyte b)
@@ -583,7 +589,8 @@ private:
         _patternFill = null;
         _patternIsStencil = false;
         _stencilBaseContent = null;
-        _stateStack ~= State(currentOpenedNestedGroups() + 1);
+        _stateStack ~= st;
+        st.openedNestedGroups++;
         output(format(`<g transform="translate(0,%s)">`, convertFloatToText(_pageHeightMm * (_numberOfPage-1))));
     }
 
@@ -626,8 +633,8 @@ private:
     {
         if (_patternIsStencil && _stencilBaseContent.length)
             return format(`url(#%s)`, registerPattern(_stencilBaseWidth, _stencilBaseHeight,
-                bakeStencilColors(_stencilBaseContent, _currentFill, _currentStroke)));
-        return _patternFill.length ? _patternFill : _currentFill;
+                bakeStencilColors(_stencilBaseContent, st.currentFill, st.currentStroke)));
+        return _patternFill.length ? _patternFill : st.currentFill;
     }
 
     /// Replace the sentinels in a stencil cell's content: filled geometry gets `fillColor`, stroked geometry
