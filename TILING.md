@@ -62,7 +62,11 @@ pattern emitted is therefore PaintType 1 (coloured).
   frame does; the cache flushes above are the manual equivalent (issue #24).
 - SVG carries stencil colours through sentinel strings and rewrites them with `.replace()` on serialized
   markup; prepending them structurally, as PDF does, would be more robust.
-- Whether cells that carry their own colours are worth the stencil/coloured distinction at all.
+- Whether cells that carry their own colours are worth the stencil/coloured distinction at all. Branch
+  `stencil_only_tiling` explores making every cell a stencil: it takes the colour-detection flag, the SVG
+  pattern-colour fields and `findOrAddPattern` out of both backends (87 insertions, 179 deletions, with the
+  unittests adapted rather than dropped), and the example's two-colour checker cell then stops working. That
+  is a decision about what the hatching styles must express, not a cleanup, so it is not taken here.
 
 ## Checking a change
 
