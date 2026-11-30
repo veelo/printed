@@ -350,7 +350,7 @@ final class PDFDocument : IRenderingContext2D
         _fillStyle = brush;
         if (_inTile)
             _tileSetColor = true; // Explicit colour inside a tile -> coloured cell instead of stencil
-        if (_fillStyleIsPattern || _fillStyle != _pdfFillStyle)
+        if (fillIsPattern() || _fillStyle != _pdfFillStyle)
         {
             ubyte[4] c = brush.toRGBAColor();
             outFloat(c[0] / 255.0f);
@@ -359,9 +359,7 @@ final class PDFDocument : IRenderingContext2D
             output(" rg");
             setNonStrokeAlpha(c[3]);
             _pdfFillStyle = brush;
-            _fillStyleIsPattern = false;
-            _activePatternName = null; // An explicit fill colour supersedes any active tiling pattern
-            _activePatternIsStencil = false;
+            _activePattern = -1; // an explicit fill colour supersedes any active tiling pattern
             _activeStencilSource = -1;
         }
     }
@@ -584,13 +582,13 @@ private:
 
     // <tiling patterns>
 
-    // What the next painted shape fills with, when that is a pattern rather than a colour. The concrete pattern is
-    // resolved at paint time (emitActivePattern), so a stencil takes the contour's colours, not those that happened
-    // to be current at endTile.
-    bool _fillStyleIsPattern;
-    string _activePatternName; // PaintType 1 pattern registered by installPattern
-    bool _activePatternIsStencil;
-    int _activeStencilSource = -1; // uncoloured source whose PaintType 1 tinted variant is built at paint time
+    // What the next painted shape fills with when that is a pattern rather than a colour: an index into `_patterns`
+    // for a cell that carries its own colours, or an index into `_stencilSources` for an uncoloured cell whose
+    // PaintType 1 variant is built from the contour's colours at paint time (see emitActivePattern).
+    // At most one of the two is set.
+    int _activePattern = -1;
+    int _activeStencilSource = -1;
+    bool fillIsPattern() => _activePattern >= 0 || _activeStencilSource >= 0;
 
     // The page buffer parked while a cell is being defined, plus the cell's dimensions (see beginTile/endTile).
     ubyte[] _parkedBytes;
@@ -627,7 +625,8 @@ private:
         // and never appear in the cell at all.
         _pdfFillStyle = Brush.init;
         _pdfStrokeStyle = Brush.init;
-        _fillStyleIsPattern = false;
+        _activePattern = -1; // the cell paints with plain colours, not with the page's pattern
+        _activeStencilSource = -1;
         _isSetDashPattern = false;
         _tileSetColor = false; // until a style setter runs inside this tile, it is a stencil cell
     }
@@ -671,11 +670,11 @@ private:
     {
         if (!isStencil)
         {
-            PatternDesc* pattern = findOrAddPattern(cell);
-            if (pattern is null)
+            int pattern = findOrAddPattern(cell);
+            if (pattern < 0)
                 return;
-            _activePatternName = pattern.pdfName;
-            _activePatternIsStencil = false;
+            _activePattern = pattern;
+            _activeStencilSource = -1;
         }
         else
         {
@@ -688,12 +687,10 @@ private:
                 src = cast(int)_stencilSources.length - 1;
             }
             _activeStencilSource = src;
-            _activePatternIsStencil = true;
+            _activePattern = -1;
         }
 
-        // Remember the active pattern to apply on the next painted shape; emit nothing yet. The concrete pattern
-        // that gets painted (with the right colour baked in for a stencil) is resolved at paint time.
-        _fillStyleIsPattern = true;
+        // The concrete pattern is picked at paint time, so emit nothing here.
         _pdfFillStyle = Brush.init;
     }
 
@@ -701,39 +698,29 @@ private:
     /// fill, using the contour's colours. Called right before each painted shape; no-op when no pattern is active.
     void emitActivePattern()
     {
-        if (!_fillStyleIsPattern)
+        if (!fillIsPattern())
             return;
 
         // A coloured cell paints as-is; a stencil cell has its PaintType 1 variant built here, from the contour's
         // current fill colour (rg, for filled cell geometry) and stroke colour (RG, for stroked cell geometry).
-        string paintName;
-        if (_activePatternIsStencil)
+        int paint = _activePattern;
+        if (_activeStencilSource >= 0)
         {
-            if (_activeStencilSource < 0 || _activeStencilSource >= cast(int)_stencilSources.length)
-                return; // no stencil source to paint from
             ubyte[4] fillTint = _fillStyle.toRGBAColor();
             ubyte[4] strokeTint = _strokeStyle.toRGBAColor();
-            PatternDesc* tinted = findOrAddTintedPattern(_activeStencilSource, fillTint, strokeTint);
-            if (tinted is null)
-                return; // no cell to paint
-            paintName = tinted.pdfName;
+            paint = findOrAddTintedPattern(_activeStencilSource, fillTint, strokeTint);
         }
-        else
-        {
-            if (_activePatternName.length == 0)
-                return;
-            paintName = _activePatternName;
-        }
+        if (paint < 0)
+            return; // no cell to paint
 
         // Register the pattern on this page's resources so the reference below resolves.
-        PatternDesc* used = patternByName(paintName);
-        if (used !is null)
-            currentPage.markAsUsingThisPattern(used.pdfName, used.id);
+        ref PatternDesc pattern = _patterns[paint];
+        currentPage.markAsUsingThisPattern(pattern.pdfName, pattern.id);
 
         // Select the pattern colour space by name and reference the (coloured) pattern.
         outDelim();
         output("/Pattern cs");
-        outName(paintName);
+        outName(pattern.pdfName);
         output(" scn");
 
         // The cell's own stream never carries an alpha operator: pin the non-stroke alpha so a semi-transparent
@@ -768,18 +755,18 @@ private:
     // that no orphan pattern is ever emitted.
     TilingCell[] _stencilSources;
 
-    /// Find an existing pattern identical to `cell`, or create a new one. Only natively coloured cells are
-    /// registered here; a stencil cell is kept apart as a source (see findOrAddTintedPattern).
-    /// Returns: pointer into `_patterns`, or null if `cell` has no content.
-    PatternDesc* findOrAddPattern(TilingCell cell)
+    /// Index in `_patterns` of an existing pattern identical to `cell`, or of a new one. Only natively coloured
+    /// cells are registered here; a stencil cell is kept apart as a source (see findOrAddTintedPattern).
+    /// Returns: -1 if `cell` has no content.
+    int findOrAddPattern(TilingCell cell)
     {
-        foreach(ref p; _patterns)
+        foreach (int i, ref p; _patterns)
             if (p.stencilSource == -1 && p.cell.width == cell.width && p.cell.height == cell.height
                 && p.cell.content == cell.content)
-                return &p;
+                return i;
 
         if (cell.content.length == 0)
-            return null; // an empty pattern would paint nothing at all
+            return -1; // an empty pattern would paint nothing at all
 
         PatternDesc p;
         p.id = _pool.allocateObjectId();
@@ -787,25 +774,16 @@ private:
         p.cell = cell;
         p.stencilSource = -1; // natively coloured cell, not derived from a stencil source
         _patterns ~= p;
-        return &_patterns[$-1];
+        return cast(int)_patterns.length - 1;
     }
 
-    /// Index of an existing stencil source identical to `cell`, or -1 if there is none.
+    /// Index in `_stencilSources` of an existing stencil source identical to `cell`, or -1 if there is none.
     int stencilSourceIndex(TilingCell cell)
     {
-        foreach(ref s; _stencilSources)
+        foreach (int i, ref s; _stencilSources)
             if (s.width == cell.width && s.height == cell.height && s.content == cell.content)
-                return cast(int)(&s - &_stencilSources[0]);
+                return i;
         return -1;
-    }
-
-    /// Look up a registered pattern by its PDF name. Returns: pointer into `_patterns`, or null if absent.
-    PatternDesc* patternByName(string name)
-    {
-        foreach(ref p; _patterns)
-            if (p.pdfName == name)
-                return &p;
-        return null;
     }
 
     /**
@@ -813,14 +791,15 @@ private:
     colours baked in, by prepending both colour operators to the cell: "<r> <g> <b> rg" for filled geometry and
     "<r> <g> <b> RG" for stroked geometry (a pattern's content stream starts from the default graphics state, so
     each kind of geometry paints its own tint). Deduplicated per (source, fillTint, strokeTint).
+    Returns: index in `_patterns`, or -1 if there is no such source.
     */
-    PatternDesc* findOrAddTintedPattern(int srcIndex, ubyte[4] fillTint, ubyte[4] strokeTint)
+    int findOrAddTintedPattern(int srcIndex, ubyte[4] fillTint, ubyte[4] strokeTint)
     {
         if (srcIndex < 0 || srcIndex >= cast(int)_stencilSources.length)
-            return null;
+            return -1;
         ref TilingCell src = _stencilSources[srcIndex];
         if (src.content.length == 0)
-            return null;
+            return -1;
 
         // Formatted by the same helper as outFloat() so identical tints dedup to an identical stream string.
         string tintedContent = format("%s %s %s rg %s %s %s RG ",
@@ -829,9 +808,9 @@ private:
             ~ src.content;
 
         // Reuse a previously baked variant of this same source+tint if present.
-        foreach(ref p; _patterns)
+        foreach (int i, ref p; _patterns)
             if (p.stencilSource == srcIndex && p.cell.content == tintedContent)
-                return &p;
+                return i;
 
         TilingCell tc;
         tc.width = src.width;
@@ -844,7 +823,7 @@ private:
         p.cell = tc;
         p.stencilSource = srcIndex;
         _patterns ~= p;
-        return &_patterns[$-1];
+        return cast(int)_patterns.length - 1;
     }
 
     /// Emit the pattern objects. Must happen after all pages have been written (their resources reference
@@ -1462,9 +1441,7 @@ private:
 
         _pdfFillStyle = Brush(0, 0, 0);
         _pdfStrokeStyle = Brush(0, 0, 0);
-        _fillStyleIsPattern = false; // a new page always starts in DeviceRGB colour space
-        _activePatternName = null;   // no tiling pattern carries over to a new page
-        _activePatternIsStencil = false;
+        _activePattern = -1; // a new page starts in DeviceRGB, no tiling pattern carries over
         _activeStencilSource = -1;
 
         // Restore existing state (Note: not necessary the first page, should be cached).
