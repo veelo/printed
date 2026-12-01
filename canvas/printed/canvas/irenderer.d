@@ -96,6 +96,9 @@ interface IRenderingContext2D
     /// Only path/colour/line/fill operations are allowed inside a tile; drawing text or images, or starting/ending
     /// a page, is an error.
     ///
+    /// A colour set inside the cell paints the cell's own geometry. Geometry drawn without a colour of its own
+    /// takes the colours of the shape painted with the cell, so a hatch follows that shape's outline.
+    ///
     /// See_also: endTile, which finishes the cell and installs it as the fill pattern.
     void beginTile(float widthMm, float heightMm);
 
