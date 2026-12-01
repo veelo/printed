@@ -103,10 +103,8 @@ public:
         st.currentFill = brush.toSVGColor();
         if (_inTile)
         {
-            // Inside a cell the colour belongs to the cell: it paints the cell's geometry and marks the cell as
-            // coloured rather than stencil.
+            // Inside a cell the colour belongs to the cell and paints its geometry.
             _tileFillColor = st.currentFill;
-            _tileSetColor = true;
         }
         else
         {
@@ -126,10 +124,7 @@ public:
     {
         st.currentStroke = brush.toSVGColor();
         if (_inTile)
-        {
-            _tileSetColor = true;                // an explicit colour makes the cell coloured, not stencil
-            _tileStrokeColor = st.currentStroke; // and paints the geometry emitted into the cell
-        }
+            _tileStrokeColor = st.currentStroke; // the colour paints the geometry emitted into the cell
     }
 
     override void strokeStyle(const(char)[] color)
@@ -163,11 +158,11 @@ public:
         st = State.init;
         st.openedNestedGroups = openedNestedGroups;
 
-        // Cell geometry is emitted with sentinel colours and painted with the contour's colours at paint time,
-        // unless a colour is set inside the cell, which makes it a coloured cell.
-        _tileSetColor = false;
-        _tileStrokeColor = stencilStrokePlaceholder;
-        _tileFillColor = stencilFillPlaceholder;
+        // Cell geometry carries no colour unless one is set inside the cell; what carries none inherits the
+        // contour's from the group the pattern is registered with (see effectiveFill).
+        _cellNeedsColours = false;
+        _tileStrokeColor = null;
+        _tileFillColor = null;
     }
 
     /// Finish the tile started by `beginTile` and install it as the fill for subsequent shapes (via `url(#id)`).
@@ -189,10 +184,10 @@ public:
         if (_tileWidthMm <= 0 || _tileHeightMm <= 0 || tileContent.length == 0)
             return; // degenerate/empty cell: keep the current fill rather than install a broken pattern
 
-        if (!_tileSetColor)
+        if (_cellNeedsColours)
         {
-            // Park the cell with its sentinels still in it and register it at paint time, per contour colour pair:
-            // one <pattern> cannot vary its baked colours per referencing shape, and currentColor inside pattern
+            // Park the cell uncoloured and register the <pattern> at paint time, once per contour colour pair:
+            // one <pattern> cannot vary its colours per referencing shape, and currentColor inside pattern
             // content does not inherit from the referencing element in most renderers.
             _stencilCell = StencilCell(_tileWidthMm, _tileHeightMm, tileContent);
             _patternFill = null;
@@ -232,18 +227,18 @@ public:
 
     override void fillRect(float x, float y, float width, float height)
     {
-        // Inside a tile, filled geometry takes the tile's fill colour: a sentinel for a stencil cell (baked at
-        // paint time), or the explicit colour set inside the tile. On the page it paints with _currentFill.
-        string fillColor = _inTile ? _tileFillColor : st.currentFill;
-        output(format(`<rect x="%s" y="%s" width="%s" height="%s" fill="%s"/>`,
-                      convertFloatToText(x), convertFloatToText(y), convertFloatToText(width), convertFloatToText(height), fillColor));
+        string fill = fillAttr(st.currentFill);
+        string stroke = fill.length ? null : ` stroke="none"`; // inherited fill comes with the group's stroke too
+        output(format(`<rect x="%s" y="%s" width="%s" height="%s"%s%s/>`,
+                      convertFloatToText(x), convertFloatToText(y), convertFloatToText(width), convertFloatToText(height),
+                      fill, stroke));
     }
 
     override void strokeRect(float x, float y, float width, float height)
     {
-        output(format(`<rect x="%s" y="%s" width="%s" height="%s" stroke="%s" stroke-width="%s" stroke-dasharray="%-(%f %)" stroke-dashoffset="%f" fill="none"/>`,
+        output(format(`<rect x="%s" y="%s" width="%s" height="%s"%s stroke-width="%s" stroke-dasharray="%-(%f %)" stroke-dashoffset="%f" fill="none"/>`,
                       convertFloatToText(x), convertFloatToText(y), convertFloatToText(width), convertFloatToText(height), 
-                      st.currentStroke, convertFloatToText(st.currentLineWidth), st.dashSegments, st.dashOffset));
+                      strokeAttr(), convertFloatToText(st.currentLineWidth), st.dashSegments, st.dashOffset));
     }
 
     override TextMetrics measureText(const(char)[] text)
@@ -340,16 +335,14 @@ public:
 
     override void fill()
     {
-        string fillColor = _inTile ? _tileFillColor : effectiveFill();
-        output(format(`<path d="%s" fill="%s"/>`, _currentPath, fillColor));
+        string fill = fillAttr(effectiveFill());
+        string stroke = fill.length ? null : ` stroke="none"`; // inherited fill comes with the group's stroke too
+        output(format(`<path d="%s"%s%s/>`, _currentPath, fill, stroke));
     }
 
     override void stroke()
     {
-        // Inside a tile, use the tile's resolved stroke colour: the sentinel for a stencil (replaced by the
-        // contour colour at paint time), or the explicit colour baked if one was set.
-        string strokeColor = _inTile ? _tileStrokeColor : st.currentStroke;
-        output(format(`<path d="%s" fill="none" stroke="%s" stroke-width="%s" stroke-dasharray="%-(%f %)" stroke-dashoffset="%f"/>`, _currentPath, strokeColor, convertFloatToText(st.currentLineWidth), st.dashSegments, st.dashOffset));
+        output(format(`<path d="%s" fill="none"%s stroke-width="%s" stroke-dasharray="%-(%f %)" stroke-dashoffset="%f"/>`, _currentPath, strokeAttr(), convertFloatToText(st.currentLineWidth), st.dashSegments, st.dashOffset));
     }
 
     override void fillAndStroke()
@@ -460,27 +453,24 @@ private:
     // inside the cell may not pop.
     size_t _tileStackLength;
 
-    // The colours used by geometry emitted into the cell: sentinel placeholders while it is a stencil, an
-    // explicit colour once one is set inside it.
-    bool _tileSetColor;
-    string _tileStrokeColor = stencilStrokePlaceholder;
-    string _tileFillColor = stencilFillPlaceholder;
-    // A captured cell kept apart from the registered patterns: its placeholders are replaced with the contour's
-    // colours and only then is the <pattern> registered, so every distinct colour pair gets its own pattern.
+    // The colours used by geometry emitted into the cell: empty means that geometry carries no colour of its own
+    // and inherits the contour's from the group the pattern is registered with (see effectiveFill).
+    string _tileStrokeColor;
+    string _tileFillColor;
+    // Set by fillAttr/strokeAttr for geometry that carries no colour: endTile then defers the <pattern> to paint
+    // time so the contour's colours can be supplied, instead of registering the cell as it stands.
+    bool _cellNeedsColours;
+    // A captured cell kept apart from the registered patterns: the <pattern> is only registered at paint time,
+    // wrapped in a group carrying the contour's colours, so every distinct colour pair gets its own pattern.
     struct StencilCell
     {
         float  width;   // cell width in millimeters
         float  height;  // cell height in millimeters
-        string content; // the captured markup of one cell, placeholders still in it
+        string content; // the captured markup of one cell, its geometry still uncoloured
     }
     StencilCell _stencilCell;
     // An empty cell is the state "no stencil installed": every site that installs a pattern or a colour clears it.
     bool patternIsStencil() => _stencilCell.content.length > 0;
-
-    // Sentinels on stencil geometry, replaced by the contour's colours at paint time; chosen so they cannot
-    // collide with a colour string from Brush.toSVGColor() or with a named colour.
-    enum string stencilStrokePlaceholder = "__stencil__";
-    enum string stencilFillPlaceholder = "__stencil_fill__";
 
     static struct PatternSVGInfo
     {
@@ -591,21 +581,40 @@ private:
     FontSVGInfo[OpenTypeFont] _fontSVGInfos;
 
     /// The fill for the next painted shape: the active pattern's `url(#..)`, or the current solid colour. A
-    /// stencil pattern is registered here, at paint time, with its sentinels replaced by the contour's colours.
+    /// stencil pattern is registered here, at paint time, as its content wrapped in a group carrying the
+    /// contour's colours: cell geometry that sets no colour of its own inherits them from that group. Doing this
+    /// at paint time, once per colour pair, is what makes it possible: one <pattern> cannot vary its colours per
+    /// referencing shape, and currentColor inside pattern content does not inherit from the referencing element.
     string effectiveFill()
     {
         if (patternIsStencil())
             return format(`url(#%s)`, registerPattern(_stencilCell.width, _stencilCell.height,
-                bakeStencilColors(_stencilCell.content, st.currentFill, st.currentStroke)));
+                format(`<g fill="%s" stroke="%s">%s</g>`, st.currentFill, st.currentStroke, _stencilCell.content)));
         return _patternFill.length ? _patternFill : st.currentFill;
     }
 
-    /// Replace the sentinels in a stencil cell: filled geometry gets `fillColor`, stroked geometry `strokeColor`.
-    string bakeStencilColors(string content, string fillColor, string strokeColor)
+    /// The fill attribute for geometry emitted now. On the page that is `pageColor`; inside a cell it is the
+    /// cell's own colour, or no attribute at all, in which case the geometry inherits both colours from the group
+    /// the stencil pattern is registered with (see effectiveFill) and must suppress the one it does not want.
+    string fillAttr(string pageColor)
     {
-        import std.array : replace;
-        return content.replace(`fill="` ~ stencilFillPlaceholder ~ `"`, `fill="` ~ fillColor ~ `"`)
-                      .replace(`stroke="` ~ stencilStrokePlaceholder ~ `"`, `stroke="` ~ strokeColor ~ `"`);
+        if (!_inTile)
+            return ` fill="` ~ pageColor ~ `"`;
+        if (_tileFillColor.length)
+            return ` fill="` ~ _tileFillColor ~ `"`;
+        _cellNeedsColours = true;
+        return null;
+    }
+
+    /// The stroke attribute for geometry emitted now, as fillAttr.
+    string strokeAttr()
+    {
+        if (!_inTile)
+            return ` stroke="` ~ st.currentStroke ~ `"`;
+        if (_tileStrokeColor.length)
+            return ` stroke="` ~ _tileStrokeColor ~ `"`;
+        _cellNeedsColours = true;
+        return null;
     }
 
     /// Register a captured tile as a pattern for <defs>, deduplicated by size and content.
@@ -837,14 +846,49 @@ unittest
     // The green shape after an explicit fillStyle must use the colour, proving the pattern did not leak.
     assert(canFind(svgText, `fill="rgba(0,255,0,1.000000)"`), "explicit fillStyle after a tile was overridden by the pattern");
 
-    // No colour was set inside the tile, so it is a stencil: at paint time its cell paths must be emitted with the
-    // contour (stroke) colour baked into the pattern, not "currentColor" (which most SVG renderers resolve to black
-    // inside <pattern> content). This matches the PDF backend tinting PaintType 2 from the contour's stroke colour,
-    // so both backends agree when no style is set inside the tile (the hatch follows the contour, not black).
+    // No colour was set inside the tile, so it is a stencil: the cell's geometry carries no colour of its own and
+    // inherits the contour's from a group wrapping the pattern content. (currentColor inside <pattern> content
+    // resolves to black in most renderers, so the colours cannot be left to the referencing shape.) This matches
+    // the PDF backend tinting the cell from the contour's colours, so both backends agree when no style is set
+    // inside the tile (the hatch follows the contour, not black).
     assert(!canFind(svgText, `stroke="currentColor"`), "stencil tile paths still used currentColor");
-    assert(!canFind(svgText, `"__stencil__"`), "stencil placeholder was not replaced at paint time");
-    // The pattern content must carry the red contour colour as its baked stroke.
-    assert(canFind(svgText, `stroke="rgba(255,0,0,1.000000)"`), "stencil pattern did not bake the contour stroke colour");
+    ptrdiff_t patternStart = svgText.indexOf(`<pattern id="Pattern1"`);
+    assert(patternStart >= 0);
+    assert(canFind(svgText[patternStart .. $], `<g fill="#000" stroke="rgba(255,0,0,1.000000)">`),
+           "the stencil pattern did not carry the contour colours");
+    // The cell's own geometry is inside that group, uncoloured.
+    assert(canFind(svgText[patternStart .. $], `stroke-width=".25"`), "the cell lost its own line width");
+}
+
+// A cell that sets one colour and not the other: geometry that carries a colour keeps it, geometry that does
+// not inherits the contour's. The old sentinel form emitted an unusable colour for the latter.
+unittest
+{
+    import std.algorithm : canFind;
+
+    auto svg = new SVGDocument(100, 100);
+
+    svg.beginTile(4, 4);
+        svg.fillStyle("#00ff00");
+        svg.fillRect(0, 0, 2, 2); // the cell's own colour
+        svg.beginPath(0, 4);
+        svg.lineTo(4, 0);
+        svg.stroke();             // no stroke colour was set in the cell
+    svg.endTile();
+
+    svg.strokeStyle("#ff0000");
+    svg.beginPath(10, 10);
+    svg.lineTo(40, 10);
+    svg.lineTo(40, 40);
+    svg.closePath();
+    svg.fillAndStrokeWinding();
+
+    string svgText = cast(string) svg.bytes;
+    ptrdiff_t patternStart = svgText.indexOf(`<pattern id="Pattern1"`);
+    assert(patternStart >= 0, "the cell was not registered as a pattern");
+    string pattern = svgText[patternStart .. svgText.indexOf("</pattern>", patternStart)];
+    assert(canFind(pattern, `fill="rgba(0,255,0,1.000000)"`), "the cell's own colour did not survive");
+    assert(canFind(pattern, `stroke="rgba(255,0,0,1.000000)"`), "the uncoloured path did not get the contour colour");
 }
 
 // A tile cell brackets its drawing with its own state frame (beginTile pushes, endTile pops). This checks the two
