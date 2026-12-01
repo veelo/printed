@@ -327,12 +327,12 @@ public:
 
     override void fillAndStroke()
     {
-        output(format(`<path d="%s" fill="%s" stroke="%s" stroke-width="%s" stroke-dasharray="%-(%f %)" stroke-dashoffset="%f"/>`, _currentPath, effectiveFill(), st.currentStroke, convertFloatToText(st.currentLineWidth), st.dashSegments, st.dashOffset));
+        output(format(`<path d="%s"%s%s stroke-width="%s" stroke-dasharray="%-(%f %)" stroke-dashoffset="%f"/>`, _currentPath, fillAttr(true), strokeAttr(), convertFloatToText(st.currentLineWidth), st.dashSegments, st.dashOffset));
     }
 
     override void fillAndStrokeWinding()
     {
-        output(format(`<path d="%s" fill="%s" fill-rule="nonzero" stroke="%s" stroke-width="%s" stroke-dasharray="%-(%f %)" stroke-dashoffset="%f"/>`, _currentPath, effectiveFill(), st.currentStroke, convertFloatToText(st.currentLineWidth), st.dashSegments, st.dashOffset));
+        output(format(`<path d="%s"%s fill-rule="nonzero"%s stroke-width="%s" stroke-dasharray="%-(%f %)" stroke-dashoffset="%f"/>`, _currentPath, fillAttr(true), strokeAttr(), convertFloatToText(st.currentLineWidth), st.dashSegments, st.dashOffset));
     }
 
     override void closePath()
@@ -565,17 +565,20 @@ private:
 
     /// The fill attribute for geometry emitted now: on the page, the installed pattern or the current colour;
     /// inside a cell, the colour set there, or no fill attribute at all so that the geometry inherits the contour's
-    /// fill from the group the pattern is registered with (see effectiveFill). Geometry filled inside a cell is not
-    /// stroked, and the same group carries a stroke, so it has to be switched off explicitly.
-    string fillAttr()
+    /// fill from the group the pattern is registered with (see effectiveFill).
+    /// Params:
+    ///     stroked = whether this same geometry is stroked too, in which case the group's stroke must be left
+    ///               alone rather than switched off.
+    string fillAttr(bool stroked = false)
     {
         if (!_inTile)
             return ` fill="` ~ effectiveFill() ~ `"`;
-        return (_tileFillColor.length ? ` fill="` ~ _tileFillColor ~ `"` : null) ~ ` stroke="none"`;
+        string colour = _tileFillColor.length ? ` fill="` ~ _tileFillColor ~ `"` : null;
+        return stroked ? colour : colour ~ ` stroke="none"`; // filled-only geometry never takes the group's stroke
     }
 
-    /// The stroke attribute for geometry emitted now, as fillAttr. Such geometry is never filled, which the emitter
-    /// states explicitly, so it never takes the fill of the group either.
+    /// The stroke attribute for geometry emitted now, as fillAttr. Geometry stroked this way is never filled, which
+    /// the emitter states explicitly, so it never takes the fill of the group either.
     string strokeAttr()
     {
         if (!_inTile)
@@ -812,16 +815,16 @@ unittest
     // The green shape after an explicit fillStyle must use the colour, proving the pattern did not leak.
     assert(canFind(svgText, `fill="rgba(0,255,0,1.000000)"`), "explicit fillStyle after a tile was overridden by the pattern");
 
-    // No colour was set inside the tile, so it is a stencil: the cell's geometry carries no colour of its own and
-    // inherits the contour's from a group wrapping the pattern content. (currentColor inside <pattern> content
-    // resolves to black in most renderers, so the colours cannot be left to the referencing shape.) This matches
-    // the PDF backend tinting the cell from the contour's colours, so both backends agree when no style is set
-    // inside the tile (the hatch follows the contour, not black).
-    assert(!canFind(svgText, `stroke="currentColor"`), "stencil tile paths still used currentColor");
+    // Nothing set a colour inside the tile, so the cell's geometry carries no colour of its own and inherits the
+    // contour's from a group wrapping the pattern content. (currentColor inside <pattern> content resolves to black
+    // in most renderers, so the colours cannot be left to the referencing shape.) The PDF backend does the same by
+    // putting the contour's colours at the head of the cell, so both backends agree when nothing is set inside the
+    // tile: the hatch follows the contour, not black.
+    assert(!canFind(svgText, `stroke="currentColor"`), "tile paths used currentColor for their stroke");
     ptrdiff_t patternStart = svgText.indexOf(`<pattern id="Pattern1"`);
     assert(patternStart >= 0);
     assert(canFind(svgText[patternStart .. $], `<g fill="#000" stroke="rgba(255,0,0,1.000000)">`),
-           "the stencil pattern did not carry the contour colours");
+           "the pattern did not carry the contour colours");
     // The cell's own geometry is inside that group, uncoloured.
     assert(canFind(svgText[patternStart .. $], `stroke-width=".25"`), "the cell lost its own line width");
 }
@@ -864,6 +867,48 @@ unittest
     assert(canFind(pattern, `<path d="M0 4 L4 0" fill="none" stroke-width=`),
            "the uncoloured path did not inherit the contour's stroke");
     assert(canFind(pattern, `<g fill="`), "the pattern content was not wrapped in the contour colour group");
+}
+
+// A cell paints with colours only, never with a pattern installed earlier: PDF cannot select a pattern colour
+// space inside a pattern's content stream, so SVG must not reference one from inside a cell either, even for the
+// paint methods that ask for both fill and stroke at once.
+unittest
+{
+    import std.algorithm : canFind;
+
+    auto svg = new SVGDocument(100, 100);
+
+    svg.beginTile(4, 4); // installed, and the only pattern so far
+        svg.strokeStyle("#0000ff");
+        svg.beginPath(0, 0);
+        svg.lineTo(4, 4);
+        svg.stroke();
+    svg.endTile();
+
+    svg.beginTile(8, 8); // this cell fills and strokes its own geometry
+        svg.fillStyle("#00ff00");
+        svg.strokeStyle("#ff0000");
+        svg.beginPath(0, 0);
+        svg.lineTo(8, 0);
+        svg.lineTo(8, 8);
+        svg.closePath();
+        svg.fillAndStrokeWinding();
+    svg.endTile();
+
+    // Paint with the second cell; the first one was superseded and never reaches the output.
+    svg.beginPath(10, 10);
+    svg.lineTo(60, 10);
+    svg.lineTo(60, 60);
+    svg.closePath();
+    svg.fill();
+
+    string svgText = cast(string) svg.bytes;
+    ptrdiff_t patternStart = svgText.indexOf(`<pattern id="Pattern1"`);
+    assert(patternStart >= 0, "the second cell was not registered as a pattern");
+    string pattern = svgText[patternStart .. svgText.indexOf("</pattern>", patternStart)];
+    assert(canFind(pattern, `fill="rgba(0,255,0,1.000000)"`), "the cell's own fill was not emitted");
+    assert(canFind(pattern, `stroke="rgba(255,0,0,1.000000)"`), "the cell's own stroke was not emitted");
+    assert(!canFind(pattern, `url(#`), "a cell referenced another pattern as its paint");
 }
 
 // A tile cell brackets its drawing with its own state frame (beginTile pushes, endTile pops). This checks the two

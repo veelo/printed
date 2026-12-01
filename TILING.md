@@ -24,6 +24,10 @@ the cell as the current fill.
   painted with two different colour pairs becomes two patterns.
 - PDF tracks patterns by index into `_patterns` rather than by name: the names are unique by construction, but
   looking one up by name is a needless scan and a pointer into that array is invalidated by the next append.
+- A cell paints with colours, never with another pattern: PDF can only select a pattern colour space when painting
+  on the page, so a cell's markup must not reference one either. All four paint methods (`fill`, `stroke`,
+  `fillRect`/`strokeRect`, `fillAndStroke`/`fillAndStrokeWinding`) therefore take their colours from the same two
+  helpers inside a cell.
 - Misuse is asserted (nested tiles, text, images or PDF objects inside a cell, unmatched `endTile`);
   degenerate but legal input degrades quietly by keeping the previous fill. Exceptions stay reserved for
   conditions a caller can act on, such as finalizing a document twice. In `-release` the asserts are gone.
